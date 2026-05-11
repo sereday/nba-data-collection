@@ -133,7 +133,7 @@ def run_features_stage(job):
 
     for numeric_col in [target_stat, "MIN", "MIN_filled"]:
         if numeric_col in df.columns:
-            df[numeric_col] = pd.to_numeric(df[numeric_col], errors="coerce")
+            df[numeric_col] = pd.to_numeric(df[numeric_col], errors="coerce").astype(float)
 
     if "is_home" not in df.columns:
         if "MATCHUP" not in df.columns:
@@ -195,10 +195,20 @@ def run_features_stage(job):
         # --- pivots (split) ---
         # Home row:  O_ = home qualified players,  D_ = road qualified players,  target = home pts
         # Road row:  O_ = road qualified players,  D_ = home qualified players,  target = road pts
-        home_off = _build_pivot(df, is_home=1, prefix="O", target_col="tm_PTS", min_threshold=min_threshold, feature_type=feature_type)
-        road_off = _build_pivot(df, is_home=0, prefix="O", target_col="tm_PTS", min_threshold=min_threshold, feature_type=feature_type)
-        home_def = _build_pivot(df, is_home=0, prefix="D", min_threshold=min_threshold, feature_type=feature_type)
-        road_def = _build_pivot(df, is_home=1, prefix="D", min_threshold=min_threshold, feature_type=feature_type)
+
+        # Shared game universe: only games with qualified players on both sides
+        min_col = "MIN_filled" if "MIN_filled" in df.columns else "MIN"
+        df["_MIN_float"] = df[min_col].apply(_parse_min)
+        qualified_games_home = set(df[(df["is_home"] == 1) & (df["_MIN_float"] >= min_threshold)]["GAME_ID"])
+        qualified_games_road = set(df[(df["is_home"] == 0) & (df["_MIN_float"] >= min_threshold)]["GAME_ID"])
+        shared_games = sorted(qualified_games_home & qualified_games_road)
+        df = df.drop(columns=["_MIN_float"])
+        print(f"  shared game universe: {len(shared_games)} games ({len(qualified_games_home)} home-qualified, {len(qualified_games_road)} road-qualified)")
+
+        home_off = _build_pivot(df, is_home=1, prefix="O", target_col="tm_PTS", min_threshold=min_threshold, feature_type=feature_type, game_universe=shared_games)
+        road_off = _build_pivot(df, is_home=0, prefix="O", target_col="tm_PTS", min_threshold=min_threshold, feature_type=feature_type, game_universe=shared_games)
+        home_def = _build_pivot(df, is_home=0, prefix="D", min_threshold=min_threshold, feature_type=feature_type, game_universe=shared_games)
+        road_def = _build_pivot(df, is_home=1, prefix="D", min_threshold=min_threshold, feature_type=feature_type, game_universe=shared_games)
 
         if debug:
             _save_debug({
@@ -386,10 +396,9 @@ def run_features_stage(job):
 
 
 def _build_career_summary(job: dict, out_dir: str) -> None:
-    """Aggregate player_season_stats across all seasons into a career summary."""
+    """Aggregate player_season_stats and bio data across all seasons into a career summary."""
     data_dir = get_output_directory(job)
     season_types = job.get("season_types", ["Regular"])
-    # Only use Regular season for career MPG
     use_type = "Regular" if "Regular" in season_types else season_types[0]
 
     files = sorted(data_dir.glob(f"*_{use_type}_player_season_stats.csv"))
@@ -397,11 +406,23 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
         print(f"  career_summary: no player_season_stats files found, skipping")
         return
 
+    # Stats that are per-season totals and should be summed to career totals
+    COUNT_COLS = ["GP", "W", "L", "MIN", "FGM", "FGA", "FG3M", "FG3A",
+                  "FTM", "FTA", "OREB", "DREB", "REB", "AST", "TOV",
+                  "STL", "BLK", "BLKA", "PF", "PFD", "PTS", "DD2", "TD3"]
+    # Rate/redundant cols — recomputed from career totals or not meaningful cross-season
+    SKIP_COLS = {"NICKNAME", "TEAM_ID", "TEAM_ABBREVIATION", "TEAM_COUNT",
+                 "WNBA_FANTASY_PTS", "W_PCT", "FG_PCT", "FG3_PCT", "FT_PCT",
+                 "NBA_FANTASY_PTS", "PLUS_MINUS", "AGE"}
+
     dfs = []
     for f in files:
         try:
-            df = pd.read_csv(f, usecols=lambda c: c in {"PLAYER_ID", "GP", "MIN"},
-                             low_memory=False)
+            df = pd.read_csv(f, low_memory=False)
+            df = df.drop(columns=[c for c in df.columns if c.endswith("_RANK") or c in SKIP_COLS], errors="ignore")
+            # Ensure season column present (parse from filename if missing)
+            if "season" not in df.columns:
+                df["season"] = f.name.split("_")[0]
             dfs.append(df)
         except Exception:
             pass
@@ -410,20 +431,118 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
         return
 
     all_seasons = pd.concat(dfs, ignore_index=True)
-    all_seasons["GP"] = pd.to_numeric(all_seasons["GP"], errors="coerce").fillna(0)
     all_seasons["MIN"] = all_seasons["MIN"].apply(_parse_min)
+    for col in COUNT_COLS:
+        if col in all_seasons.columns:
+            all_seasons[col] = pd.to_numeric(all_seasons[col], errors="coerce").fillna(0)
 
-    career = (
-        all_seasons.groupby("PLAYER_ID", as_index=False)
-        .agg(
-            career_gp=("GP", "sum"),
-            career_min=("MIN", "sum"),
+    # Player name: last non-null entry per player
+    name_df = (all_seasons[all_seasons["PLAYER_NAME"].notna()]
+               .groupby("PLAYER_ID")["PLAYER_NAME"].last().reset_index())
+
+    # Seasons played count
+    if "season" in all_seasons.columns:
+        seasons_df = all_seasons.groupby("PLAYER_ID")["season"].nunique().reset_index()
+        seasons_df.columns = ["PLAYER_ID", "seasons_played"]
+    else:
+        seasons_df = None
+
+    present_counts = [c for c in COUNT_COLS if c in all_seasons.columns]
+    career = all_seasons.groupby("PLAYER_ID", as_index=False)[present_counts].sum()
+
+    # Post-era minute buckets and per-era stat totals for normalizing BLK/STL/TOV
+    if "season" in all_seasons.columns:
+        post73 = all_seasons[all_seasons["season"] >= "1973-74"]
+        post77 = all_seasons[all_seasons["season"] >= "1977-78"]
+        min_post73 = post73.groupby("PLAYER_ID")["MIN"].sum().rename("minutes_post73").reset_index()
+        min_post77 = post77.groupby("PLAYER_ID")["MIN"].sum().rename("minutes_post77").reset_index()
+        career = career.merge(min_post73, on="PLAYER_ID", how="left")
+        career = career.merge(min_post77, on="PLAYER_ID", how="left")
+        career["minutes_post73"] = career["minutes_post73"].fillna(0).round(1)
+        career["minutes_post77"] = career["minutes_post77"].fillna(0).round(1)
+        # Era-specific totals for per-36 denominators
+        if "BLK" in all_seasons.columns:
+            blk73 = post73.groupby("PLAYER_ID")["BLK"].sum().rename("_BLK_post73").reset_index()
+            career = career.merge(blk73, on="PLAYER_ID", how="left")
+        if "STL" in all_seasons.columns:
+            stl73 = post73.groupby("PLAYER_ID")["STL"].sum().rename("_STL_post73").reset_index()
+            career = career.merge(stl73, on="PLAYER_ID", how="left")
+        if "TOV" in all_seasons.columns:
+            tov77 = post77.groupby("PLAYER_ID")["TOV"].sum().rename("_TOV_post77").reset_index()
+            career = career.merge(tov77, on="PLAYER_ID", how="left")
+    else:
+        career["minutes_post73"] = 0.0
+        career["minutes_post77"] = 0.0
+
+    # Computed career rates
+    career["career_gp"] = career["GP"].astype(int)
+    career["career_min"] = career["MIN"].round(1)
+    career["career_mpg"] = (career["MIN"] / career["GP"]).round(2)
+    career["career_ppg"] = (career["PTS"] / career["GP"]).round(2)
+    career["career_rpg"] = (career["REB"] / career["GP"]).round(2)
+    career["career_apg"] = (career["AST"] / career["GP"]).round(2)
+    career["career_spg"] = (career["STL"] / career["GP"]).round(2)
+    career["career_bpg"] = (career["BLK"] / career["GP"]).round(2)
+    career["W_PCT"] = (career["W"] / career["GP"]).round(4)
+    career["FG_PCT"] = (career["FGM"] / career["FGA"]).round(4)
+    career["FG3_PCT"] = (career["FG3M"] / career["FG3A"]).round(4)
+    career["FT_PCT"] = (career["FTM"] / career["FTA"]).round(4)
+
+    # Per-36 using career_min: FGM, FGA, FTM, FTA, FG3M, FG3A, REB, AST, PTS, PF
+    _per36_base = ["FGM", "FGA", "FTM", "FTA", "FG3M", "FG3A", "REB", "AST", "PTS", "PF"]
+    for stat in _per36_base:
+        if stat in career.columns:
+            career[f"{stat}_36"] = (
+                (career[stat] / career["MIN"] * 36)
+                .replace([np.inf, -np.inf], np.nan)
+                .round(2)
+            )
+
+    # Per-36 using post-73 minutes: BLK_36, STL_36
+    for stat, col in [("BLK", "_BLK_post73"), ("STL", "_STL_post73")]:
+        if col in career.columns:
+            career[f"{stat}_36"] = (
+                (career[col] / career["minutes_post73"] * 36)
+                .replace([np.inf, -np.inf], np.nan)
+                .round(2)
+            )
+            career = career.drop(columns=[col])
+
+    # Per-36 using post-77 minutes: TOV_36
+    if "_TOV_post77" in career.columns:
+        career["TOV_36"] = (
+            (career["_TOV_post77"] / career["minutes_post77"] * 36)
+            .replace([np.inf, -np.inf], np.nan)
+            .round(2)
         )
-    )
-    career["career_mpg"] = (career["career_min"] / career["career_gp"]).round(2)
-    career["career_gp"] = career["career_gp"].astype(int)
-    career["career_min"] = career["career_min"].round(1)
+        career = career.drop(columns=["_TOV_post77"])
+
+    career = career.merge(name_df, on="PLAYER_ID", how="left")
+    if seasons_df is not None:
+        career = career.merge(seasons_df, on="PLAYER_ID", how="left")
+
+    # Join bio data (most recent season's entry per player)
+    bio_files = sorted(data_dir.glob(f"*_{use_type}_player_bios.csv"))
+    if bio_files:
+        bio_dfs = []
+        for f in bio_files:
+            try:
+                bio_dfs.append(pd.read_csv(f, low_memory=False))
+            except Exception:
+                pass
+        if bio_dfs:
+            all_bios = pd.concat(bio_dfs, ignore_index=True)
+            # Drop cols already computed or duplicated from season stats
+            bio_skip = {"PLAYER_NAME", "TEAM_ID", "TEAM_ABBREVIATION", "GP", "PTS", "REB", "AST"}
+            all_bios = all_bios.drop(columns=[c for c in bio_skip if c in all_bios.columns], errors="ignore")
+            latest_bio = all_bios.groupby("PLAYER_ID").last().reset_index()
+            career = career.merge(latest_bio, on="PLAYER_ID", how="left")
+
     career["PLAYER_ID"] = career["PLAYER_ID"].astype(str)
+    # Put identifiers first
+    id_cols = [c for c in ["PLAYER_ID", "PLAYER_NAME"] if c in career.columns]
+    other_cols = [c for c in career.columns if c not in id_cols]
+    career = career[id_cols + other_cols]
 
     save_dataframe(career, os.path.join(out_dir, "career_stats"))
-    print(f"  Career summary: {len(career)} players saved → {out_dir}/career_stats")
+    print(f"  Career summary: {len(career)} players, {len(career.columns)} columns saved → {out_dir}/career_stats")
