@@ -216,6 +216,9 @@ def _build_counterpart_stats(player_df: pd.DataFrame, output_dir: Path, results_
         (~player_df["POSITION"].astype(str).isin(["", "<NA>", "nan", "None"]))
     ].copy()
 
+    # Normalize to primary position (e.g. "G-F" → "G") for broader matching
+    has_pos["POSITION"] = has_pos["POSITION"].astype(str).str.split("-").str[0].str.strip()
+
     if len(has_pos) == 0:
         print("  counterpart_stats: no records with position data, skipping")
         return
