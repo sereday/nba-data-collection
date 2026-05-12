@@ -517,6 +517,18 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
         )
         career = career.drop(columns=["_TOV_post77"])
 
+    # Conditional shot sums: only seasons where attempts >= makes (data quality filter)
+    for make_col, att_col in [("FGM", "FGA"), ("FG3M", "FG3A"), ("FTM", "FTA")]:
+        if make_col in all_seasons.columns and att_col in all_seasons.columns:
+            valid = all_seasons[all_seasons[att_col] >= all_seasons[make_col]]
+            sums = (
+                valid.groupby("PLAYER_ID")[[make_col, att_col]]
+                .sum()
+                .rename(columns={make_col: f"{make_col}_valid", att_col: f"{att_col}_valid"})
+                .reset_index()
+            )
+            career = career.merge(sums, on="PLAYER_ID", how="left")
+
     career = career.merge(name_df, on="PLAYER_ID", how="left")
     if seasons_df is not None:
         career = career.merge(seasons_df, on="PLAYER_ID", how="left")
@@ -538,7 +550,14 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
             latest_bio = all_bios.groupby("PLAYER_ID").last().reset_index()
             career = career.merge(latest_bio, on="PLAYER_ID", how="left")
 
-    career["PLAYER_ID"] = career["PLAYER_ID"].astype(str)
+    # Join counterpart career stats (built during the clean stage)
+    cntr_career = load_dataframe(os.path.join(str(out_dir), "counterpart_career_stats"))
+    if cntr_career is not None:
+        cntr_career["PLAYER_ID"] = cntr_career["PLAYER_ID"].astype(str)
+        career["PLAYER_ID"] = career["PLAYER_ID"].astype(str)
+        career = career.merge(cntr_career, on="PLAYER_ID", how="left")
+        print(f"  Joined counterpart career stats ({len(cntr_career):,} players)")
+
     # Put identifiers first
     id_cols = [c for c in ["PLAYER_ID", "PLAYER_NAME"] if c in career.columns]
     other_cols = [c for c in career.columns if c not in id_cols]
