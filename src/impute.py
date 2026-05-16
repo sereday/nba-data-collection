@@ -95,6 +95,7 @@ def _aggregate_logs(df, group_keys):
 
 def _load_season_stats(season_plan, data_dir, suffix, output_format):
     frames = []
+    flags = []
     for season, season_type in season_plan:
         base = os.path.join(data_dir, f"{season}_{season_type}_{suffix}")
         if output_format == "parquet" and os.path.exists(base + ".parquet"):
@@ -105,7 +106,23 @@ def _load_season_stats(season_plan, data_dir, suffix, output_format):
             continue
         df["season"] = season
         df["season_type"] = season_type
+        for col in df.columns:
+            if df[col].isna().all():
+                flags.append({
+                    "step": f"_load_season_stats:{suffix}",
+                    "file": f"{season}_{season_type}_{suffix}",
+                    "season": season,
+                    "season_type": season_type,
+                    "column": col,
+                    "issue": "all-NA column — will cause dtype FutureWarning on concat",
+                })
         frames.append(df)
+    if flags:
+        validations_dir = os.path.join(os.path.dirname(data_dir), "validations")
+        os.makedirs(validations_dir, exist_ok=True)
+        flag_path = os.path.join(validations_dir, f"concat_allna_flags_{suffix}.csv")
+        pd.DataFrame(flags).to_csv(flag_path, index=False)
+        print(f"  Flagged {len(flags)} all-NA columns → {flag_path}")
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)

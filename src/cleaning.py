@@ -219,6 +219,20 @@ def _build_counterpart_stats(player_df: pd.DataFrame, output_dir: Path, results_
     # Normalize to primary position (e.g. "G-F" → "G") for broader matching
     has_pos["POSITION"] = has_pos["POSITION"].astype(str).str.split("-").str[0].str.strip()
 
+    # Checkpoint 1: position coverage by season — tells you immediately which eras are dark
+    coverage = (
+        player_df.groupby(["season", "season_type"])
+        .apply(lambda g: pd.Series({
+            "total_rows": len(g),
+            "rows_with_position": g["POSITION"].notna().sum(),
+        }), include_groups=False)
+        .reset_index()
+    )
+    coverage["pct_with_position"] = (coverage["rows_with_position"] / coverage["total_rows"] * 100).round(1)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    coverage.to_csv(results_dir / "counterpart_position_coverage.csv", index=False)
+    print(f"  counterpart_stats: position coverage saved → {results_dir}/counterpart_position_coverage.csv")
+
     if len(has_pos) == 0:
         print("  counterpart_stats: no records with position data, skipping")
         return
@@ -289,3 +303,15 @@ def _build_counterpart_stats(player_df: pd.DataFrame, output_dir: Path, results_
     career_agg["PLAYER_ID"] = career_agg["PLAYER_ID"].astype(str)
     save_dataframe(career_agg, output_dir / "counterpart_career_stats")
     print(f"  counterpart_stats: career-level ({len(career_agg):,} players) → {output_dir}/counterpart_career_stats")
+
+    # Checkpoint 2: players in game data but absent from counterpart career stats
+    all_players = (
+        player_df.groupby(["PLAYER_ID", "PLAYER_NAME"])
+        .agg(total_games=("GAME_ID", "nunique"), seasons=("season", "nunique"))
+        .reset_index()
+    )
+    all_players["PLAYER_ID"] = all_players["PLAYER_ID"].astype(str)
+    missing_cntr = all_players[~all_players["PLAYER_ID"].isin(career_agg["PLAYER_ID"])].copy()
+    missing_cntr = missing_cntr.sort_values("total_games", ascending=False)
+    missing_cntr.to_csv(results_dir / "counterpart_coverage_missing.csv", index=False)
+    print(f"  counterpart_stats: {len(missing_cntr):,} players with no counterpart data → {results_dir}/counterpart_coverage_missing.csv")

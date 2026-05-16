@@ -74,6 +74,8 @@ def _check_run_name(job: dict) -> None:
 
 
 if __name__ == "__main__":
+    import datetime, os
+
     args = parse_args()
     job = load_job_request(args.config)
 
@@ -86,4 +88,32 @@ if __name__ == "__main__":
 
     _check_run_name(job)
 
-    main(job)
+    log_dir = ROOT / "results" / "logs"
+    log_dir.mkdir(exist_ok=True)
+    run_name = job.get("run_name", "run") or "run"
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = log_dir / f"{ts}_{run_name}.log"
+
+    import io
+    class Tee:
+        def __init__(self, *streams): self.streams = streams
+        def write(self, data):
+            for s in self.streams:
+                try:
+                    s.write(data)
+                except UnicodeEncodeError:
+                    s.write(data.encode(s.encoding, errors="replace").decode(s.encoding))
+        def flush(self):
+            for s in self.streams: s.flush()
+
+    log_file = open(log_path, "w")
+    sys.stdout = Tee(sys.__stdout__, log_file)
+    sys.stderr = Tee(sys.__stderr__, log_file)
+
+    try:
+        main(job)
+    finally:
+        sys.stdout = sys.__stdout__
+        sys.stderr = sys.__stderr__
+        log_file.close()
+        print(f"Log saved → {log_path}")

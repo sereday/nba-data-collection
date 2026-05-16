@@ -152,7 +152,7 @@ def _append_top10_history(summary: dict, run_id: str) -> None:
 
 
 def _build_run_summary(job: dict, merged: pd.DataFrame, metrics: dict) -> dict:
-    GLM_TRACK = ["family", "lambda_", "alpha", "max_active_predictors",
+    GLM_TRACK = ["family", "max_active_predictors",
                  "offset_column", "weights_column", "beta_constraints"]
     glm_kwargs = job.get("glm_kwargs", {})
 
@@ -337,15 +337,19 @@ def run_gpm_stage(job) -> dict | None:
 
         print(f"H2OFrame: {h2o_frame.shape[0]} rows, {len(predictors)} predictors")
 
-        glm_kwargs = {k: v for k, v in job.get("glm_kwargs", {}).items() if not k.endswith("_note") and v is not None}
+        raw_glm = job.get("glm_kwargs", {})
+        print(f"[DEBUG] raw glm_kwargs from job_request: { {k: v for k, v in raw_glm.items() if k in ('lambda_', 'alpha', 'nfolds', 'compute_p_values')} }")
+        glm_kwargs = {k: v for k, v in raw_glm.items() if not k.endswith("_note") and v is not None}
+        print(f"[DEBUG] glm_kwargs passed to H2O: { {k: v for k, v in glm_kwargs.items() if k in ('lambda_', 'alpha', 'nfolds', 'compute_p_values')} }")
         glm = H2OGeneralizedLinearEstimator(**glm_kwargs)
         print("Training GLM...")
         glm.train(x=predictors, y=response, training_frame=h2o_frame)
 
-        _extract_glm_actual_params(glm, glm_kwargs, metrics)
-
-        coef_df = glm.coef_with_p_values().as_data_frame()
-        coef_df = coef_df.rename(columns={"names": "name"})
+        if glm_kwargs.get("compute_p_values", False):
+            coef_df = glm.coef_with_p_values().as_data_frame()
+            coef_df = coef_df.rename(columns={"names": "name"})
+        else:
+            coef_df = pd.DataFrame(list(glm.coef().items()), columns=["name", "coefficients"])
 
         if off_def_split:
             off = coef_df[coef_df["name"].str.startswith("O_")].copy()
@@ -366,7 +370,8 @@ def run_gpm_stage(job) -> dict | None:
             combined = combined.rename(columns={"coefficients": "combined_rating", "std_error": "combined_se"})
             combined["offensive_rating"] = np.nan
             combined["defensive_rating"] = np.nan
-            results = combined[["player_id", "offensive_rating", "defensive_rating", "combined_rating", "combined_se"]]
+            se_cols = ["combined_se"] if "combined_se" in combined.columns else []
+            results = combined[["player_id", "offensive_rating", "defensive_rating", "combined_rating"] + se_cols]
 
         # Join player names from source data
         for stem in ("imputed_player_data", "cleaned_player_data"):
@@ -390,15 +395,18 @@ def run_gpm_stage(job) -> dict | None:
             qg["PLAYER_ID"] = qg["PLAYER_ID"].astype(str)
             results = results.merge(qg, left_on="player_id", right_on="PLAYER_ID", how="left").drop(columns=["PLAYER_ID"])
 
-        # Join career stats (career_gp, career_min, career_mpg)
+        # Join career stats (all columns)
         career = load_dataframe(output_dir / "career_stats")
         if career is not None:
             career["PLAYER_ID"] = career["PLAYER_ID"].astype(str)
-            career = career[["PLAYER_ID", "career_gp", "career_min", "career_mpg"]]
+            # Drop PLAYER_NAME from career if already present in results to avoid _x/_y collision
+            if "player_name" in results.columns and "PLAYER_NAME" in career.columns:
+                career = career.drop(columns=["PLAYER_NAME"])
             results = results.merge(career, left_on="player_id", right_on="PLAYER_ID", how="left").drop(columns=["PLAYER_ID"])
 
         # Enrich with RAPM metrics
         results, metrics = _run_rapm_validate(job, results)
+        _extract_glm_actual_params(glm, glm_kwargs, metrics)
 
         # Reorder columns: name first, then id, sorted descending by combined_rating
         name_col = ["player_name"] if "player_name" in results.columns else []
@@ -467,12 +475,12 @@ def run_gpm_stage(job) -> dict | None:
             print(f"  Named copy saved → {named_path}")
 
         summary = _build_run_summary(job, results, metrics)
+        summary["run_name"] = job.get("run_name", "")
+        _append_top10_history(summary, summary.get("run_timestamp", ""))
         run_id = _log_to_mlflow(job, summary)
         if run_id:
             summary["mlflow_run_id"] = run_id
             summary["mlflow_tracking_uri"] = job.get("mlflow_tracking_uri", "http://localhost:5000")
-        summary["run_name"] = job.get("run_name", "")
-        _append_top10_history(summary, run_id or summary.get("run_timestamp", ""))
 
         history_path = _ROOT / "results" / "top10_history.csv"
         if history_path.exists():

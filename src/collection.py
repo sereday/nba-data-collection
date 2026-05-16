@@ -30,6 +30,7 @@ from nba_api.stats.endpoints import (
     LeagueDashTeamStats,
     LeagueLeaders,
     PlayByPlayV3,
+    CommonTeamRoster,
     PlayerIndex,
     leaguegamelog,
 )
@@ -483,10 +484,46 @@ def fetch_player_bio_data(season: str, season_type: str) -> Optional[pd.DataFram
         return None
 
 
-def fetch_roster_data(season: str) -> Optional[pd.DataFrame]:
-    """Fetch NBA player roster data for all active players in a single call."""
+def fetch_roster_data(season: str, output_dir: Optional[Path] = None) -> Optional[pd.DataFrame]:
+    """Fetch roster data with position for every team in the season via CommonTeamRoster.
+
+    Team IDs are sourced from already-saved team game files in output_dir.
+    Falls back to PlayerIndex if no team files are available (no position data).
+    """
     print(f"Fetching rosters for {season}...")
 
+    # Collect team IDs from any saved team game files for this season
+    team_ids = []
+    if output_dir is not None:
+        import glob
+        team_files = glob.glob(str(output_dir / f"{season}_*_teams.*"))
+        for f in team_files:
+            try:
+                df_t = pd.read_csv(f) if f.endswith(".csv") else pd.read_parquet(f)
+                if "TEAM_ID" in df_t.columns:
+                    team_ids.extend(df_t["TEAM_ID"].dropna().astype(int).unique().tolist())
+            except Exception:
+                pass
+        team_ids = sorted(set(team_ids))
+
+    if team_ids:
+        print(f"  Fetching CommonTeamRoster for {len(team_ids)} teams...")
+        frames = []
+        for team_id in team_ids:
+            try:
+                result = CommonTeamRoster(team_id=team_id, season=season, timeout=60)
+                df_r = result.get_data_frames()[0]
+                frames.append(df_r)
+            except Exception as e:
+                print(f"    Warning: could not fetch roster for team {team_id}: {e}")
+        if frames:
+            df = pd.concat(frames, ignore_index=True)
+            df = df.rename(columns={"PLAYER_ID": "PLAYER_ID"})  # already named correctly
+            print(f"  Retrieved {len(df):,} roster records ({df['PLAYER_ID'].nunique()} unique players)")
+            return df
+
+    # Fallback: PlayerIndex (incomplete for historical seasons — no POSITION)
+    print(f"  No team files found, falling back to PlayerIndex (may be incomplete for historical seasons)")
     try:
         result = PlayerIndex(season=season, timeout=60)
         df = result.get_data_frames()[0]
@@ -834,7 +871,7 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
         if "rosters" in season_data_types:
             filepath = output_dir / f"{season}_rosters.{output_format}"
             if not _valid_file(filepath) or overwrite:
-                df = _fetch_with_retry(lambda: fetch_roster_data(season), f"{season} rosters")
+                df = _fetch_with_retry(lambda: fetch_roster_data(season, output_dir), f"{season} rosters")
                 if df is not None:
                     save_data(df, output_dir, f"{season}_rosters", output_format)
                 else:
