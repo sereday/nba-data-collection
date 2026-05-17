@@ -42,10 +42,6 @@ def get_requested_stages(job: Dict[str, Any]) -> list[str]:
     return [normalize_stage(stage) for stage in stages]
 
 
-def get_skipped_stages(job: Dict[str, Any]) -> list[str]:
-    """Get the stages to skip from job config."""
-    return [normalize_stage(stage) for stage in job.get("skip_stages", [])]
-
 
 def generate_seasons(start_season: str, end_season: str) -> list[str]:
     """Generate an inclusive season list from start to end."""
@@ -91,9 +87,13 @@ def get_target_stat(job: Dict[str, Any]) -> str:
 
 
 def build_season_plan(job: Dict[str, Any]) -> list[str]:
-    """Build the list of seasons to process from job config, most recent first."""
+    """Build the list of seasons to process from job config.
+    Order is controlled by season_order: 'desc' (default, most recent first) or 'asc'."""
+    ascending = str(job.get("season_order", "desc")).lower() == "asc"
     if "season_start" in job and "season_end" in job:
-        return list(reversed(generate_seasons(job["season_start"], job["season_end"])))
+        seasons = generate_seasons(job["season_start"], job["season_end"])
+        return seasons if ascending else list(reversed(seasons))
     if "seasons" in job:
-        return list(reversed(job["seasons"]))
+        seasons = list(job["seasons"])
+        return seasons if ascending else list(reversed(seasons))
     raise ValueError("job_request.json must define either season_start/season_end or seasons")

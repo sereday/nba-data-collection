@@ -40,7 +40,6 @@ from config import (
     get_output_directory,
     get_output_format,
     get_requested_stages,
-    get_skipped_stages,
     load_job_request,
 )
 from cleaning import run_clean_stage
@@ -416,15 +415,21 @@ def _fetch_with_retry(fetch_fn, label: str, max_retries: int = 2) -> Optional[pd
     Both None (API error) and empty DataFrame are treated as failures.
     Returns the DataFrame on success, None after all retries are exhausted."""
     for attempt in range(max_retries):
-        result = fetch_fn()
-        if result is not None and len(result) > 0:
-            return result
-        if attempt < max_retries - 1:
+        try:
+            result = fetch_fn()
+        except Exception as e:
+            result = None
+            reason = f"exception: {e}"
+        else:
+            if result is not None and len(result) > 0:
+                return result
             reason = "empty response" if result is not None else "error"
+        if attempt < max_retries - 1:
             delay = 5 * (2 ** attempt) + random.uniform(0, 3)
-            if attempt == 0:
-                print(f"  {label}: {reason}, retrying in {delay:.1f}s ({attempt + 1}/{max_retries})")
+            print(f"  {label}: {reason}, retrying in {delay:.1f}s ({attempt + 1}/{max_retries})")
             time.sleep(delay)
+        else:
+            print(f"  {label}: failed after {max_retries} attempts ({reason})")
     return None
 
 
@@ -484,7 +489,8 @@ def fetch_player_bio_data(season: str, season_type: str) -> Optional[pd.DataFram
         return None
 
 
-def fetch_roster_data(season: str, output_dir: Optional[Path] = None) -> Optional[pd.DataFrame]:
+def fetch_roster_data(season: str, output_dir: Optional[Path] = None, base_pause: float = 6.0,
+                      shared: Optional[_SharedRateState] = None) -> Optional[pd.DataFrame]:
     """Fetch roster data with position for every team in the season via CommonTeamRoster.
 
     Team IDs are sourced from already-saved team game files in output_dir.
@@ -509,18 +515,59 @@ def fetch_roster_data(season: str, output_dir: Optional[Path] = None) -> Optiona
     if team_ids:
         print(f"  Fetching CommonTeamRoster for {len(team_ids)} teams...")
         frames = []
-        for team_id in team_ids:
+        aborted = False
+        for i, team_id in enumerate(team_ids):
+            if shared is not None:
+                try:
+                    shared.check_pause()
+                except _AbortError as e:
+                    print(f"  Roster fetch aborted: {e}")
+                    aborted = True
+                    break
             try:
-                result = CommonTeamRoster(team_id=team_id, season=season, timeout=60)
-                df_r = result.get_data_frames()[0]
-                frames.append(df_r)
-            except Exception as e:
-                print(f"    Warning: could not fetch roster for team {team_id}: {e}")
+                df_r = CommonTeamRoster(team_id=team_id, season=season, timeout=60).get_data_frames()[0]
+                if df_r is not None and len(df_r) > 0:
+                    frames.append(df_r)
+                    if shared is not None:
+                        shared.report_success(pause=base_pause)
+                else:
+                    print(f"  roster team {team_id}: empty response")
+                    if shared is not None:
+                        try:
+                            pause, is_new = shared.report_failure()
+                            if is_new and pause > 0:
+                                print(f"    Backing off {pause:.1f}s ({shared.cons_failures} consecutive)")
+                        except _AbortError as e:
+                            print(f"  Roster fetch aborted: {e}")
+                            aborted = True
+                            break
+            except _AbortError as e:
+                print(f"  Roster fetch aborted: {e}")
+                aborted = True
+                break
+            except Exception as exc:
+                print(f"  roster team {team_id}: exception: {exc}")
+                if shared is not None:
+                    try:
+                        pause, is_new = shared.report_failure()
+                        if is_new and pause > 0:
+                            print(f"    Backing off {pause:.1f}s ({shared.cons_failures} consecutive)")
+                    except _AbortError as e:
+                        print(f"  Roster fetch aborted: {e}")
+                        aborted = True
+                        break
+            if not aborted and i < len(team_ids) - 1:
+                if shared is not None:
+                    shared.sleep(base_pause)
+                else:
+                    time.sleep(base_pause)
+
         if frames:
             df = pd.concat(frames, ignore_index=True)
-            df = df.rename(columns={"PLAYER_ID": "PLAYER_ID"})  # already named correctly
             print(f"  Retrieved {len(df):,} roster records ({df['PLAYER_ID'].nunique()} unique players)")
             return df
+        if aborted:
+            return None
 
     # Fallback: PlayerIndex (incomplete for historical seasons — no POSITION)
     print(f"  No team files found, falling back to PlayerIndex (may be incomplete for historical seasons)")
@@ -561,6 +608,8 @@ def fetch_player_season_stats(season: str, season_type: str) -> Optional[pd.Data
                 timeout=60,
             )
         df = stats.get_data_frames()[0]
+        if use_leaders:
+            df = df.rename(columns={"PLAYER": "PLAYER_NAME"})
         print(f"  Retrieved {len(df):,} player season records")
         return df
     except Exception as error:
@@ -682,24 +731,12 @@ def save_data(df: pd.DataFrame, output_dir: Path, filename: str, output_format: 
 
 def get_enabled_stages(job: Dict[str, Any]) -> list[str]:
     """Determine which pipeline stages are enabled based on job config."""
-    requested = get_requested_stages(job)
-    skipped = get_skipped_stages(job)
-    enabled: list[str] = []
-
-    for stage in requested:
-        if stage in skipped:
-            print(f"Skipping configured stage: {stage}")
-            continue
-        if stage not in ALL_PIPELINE_STAGES:
-            print(f"Ignoring unknown stage: {stage}")
-            continue
-        enabled.append(stage)
-
+    enabled = [s for s in get_requested_stages(job) if s in ALL_PIPELINE_STAGES]
+    unknown = [s for s in get_requested_stages(job) if s not in ALL_PIPELINE_STAGES]
+    for s in unknown:
+        print(f"Ignoring unknown stage: {s}")
     if not enabled:
-        raise ValueError(
-            "No pipeline stages enabled. Use 'stages' or remove 'skip_stages' from job_request.json."
-        )
-
+        raise ValueError("No pipeline stages enabled. Check 'stages' in job_request.json.")
     return enabled
 
 
@@ -855,6 +892,7 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
 
     game_data_types = [dt for dt in data_types if dt in GAME_LEVEL_DATA_TYPES]
     season_data_types = [dt for dt in data_types if dt not in GAME_LEVEL_DATA_TYPES]
+    base_pause = float(job.get("base_pause", 6.0))
 
     print(f"Running import stage for {len(seasons)} season(s): {seasons[0]}–{seasons[-1]}")
     print(f"Season-level types: {season_data_types}")
@@ -863,6 +901,8 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
     print(f"Overwrite: {overwrite}\n")
 
     missing_log = output_dir.parent / "import_missing.csv"
+    max_failures = int(job.get("max_failures", 5))
+    season_shared = _SharedRateState(max_failures=max_failures, base_pause=base_pause)
 
     for season in seasons:
         season_year = int(season[:4])
@@ -871,7 +911,7 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
         if "rosters" in season_data_types:
             filepath = output_dir / f"{season}_rosters.{output_format}"
             if not _valid_file(filepath) or overwrite:
-                df = _fetch_with_retry(lambda: fetch_roster_data(season, output_dir), f"{season} rosters")
+                df = fetch_roster_data(season, output_dir, base_pause, shared=season_shared)
                 if df is not None:
                     save_data(df, output_dir, f"{season}_rosters", output_format)
                 else:
@@ -941,7 +981,6 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
 
     max_workers = int(job.get("max_workers", 4))
     max_failures = int(job.get("max_failures", 5))
-    base_pause = float(job.get("base_pause", 1.0))
     min_timeout = float(job.get("min_timeout", 3.0))
     slow_fetch_threshold = float(job.get("slow_fetch_threshold", 5.0))
     vpn_switch_threshold = int(job.get("vpn_switch_threshold", 3))
@@ -987,6 +1026,33 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
         raise RuntimeError("Import stage aborted due to too many failures — pipeline stopped")
 
 
+def _open_rosters_in_excel(job: Dict[str, Any]) -> None:
+    """Aggregate all *_rosters.csv files and open the combined file in Excel."""
+    import glob, os
+    output_dir = get_output_directory(job)
+    output_format = get_output_format(job)
+    roster_files = sorted(glob.glob(str(output_dir / f"*_rosters.{output_format}")))
+    if not roster_files:
+        print("  open_in_excel: no roster files found to aggregate")
+        return
+    frames = []
+    for f in roster_files:
+        season = Path(f).stem.replace("_rosters", "")
+        try:
+            df = pd.read_csv(f) if f.endswith(".csv") else pd.read_parquet(f)
+            df.insert(0, "season", season)
+            frames.append(df)
+        except Exception as e:
+            print(f"  open_in_excel: skipping {Path(f).name}: {e}")
+    if not frames:
+        return
+    combined = pd.concat(frames, ignore_index=True)
+    out_path = output_dir / "rosters_combined.csv"
+    combined.to_csv(out_path, index=False)
+    print(f"  open_in_excel: {len(combined):,} rows across {len(frames)} seasons → {out_path}")
+    os.startfile(str(out_path))
+
+
 def run_job(job: Dict[str, Any]) -> None:
     """Execute the enabled pipeline stages."""
     enabled_stages = get_enabled_stages(job)
@@ -1020,6 +1086,9 @@ def run_job(job: Dict[str, Any]) -> None:
         run_gpm_stage(job)
 
     print("\nPipeline completed successfully.")
+
+    if job.get("open_in_excel") and "rosters" in list(job.get("data_types", [])):
+        _open_rosters_in_excel(job)
 
 
 def main(job: Dict[str, Any] | None = None) -> None:
