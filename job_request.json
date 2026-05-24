@@ -38,6 +38,7 @@
   "season_start": "1993-94",
   "season_end": "2025-26",
   "season_order": "asc",
+  "season_types": ["Regular", "Playoffs", "Preseason", "PlayIn", "IST"],
   "training_season_start": "1951-52",
   "training_season_start__note": "earliest season included in training data; set to null to include all seasons",
   "── SECTION: GPM PARAMETERS ─────────────────────────────────": "",

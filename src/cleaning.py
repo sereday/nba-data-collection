@@ -86,8 +86,7 @@ def run_clean_stage(job: Dict[str, Any]) -> None:
             all_team_season_dfs.append(df)
 
     if not all_player_dfs:
-        print("No player data found, skipping clean stage.")
-        return
+        raise RuntimeError(f"No player game log files found in {output_dir} — run NBA_IMPORT to fetch players/teams data")
 
     # Concatenate all player data across seasons and types
     player_df = pd.concat([d for d in all_player_dfs if not d.empty], ignore_index=True)

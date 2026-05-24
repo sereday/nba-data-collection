@@ -299,8 +299,7 @@ def run_gpm_stage(job) -> dict | None:
         if os.path.exists(design_matrix_path):
             break
     else:
-        print(f"Design matrix not found in {output_dir}. Run features stage first.")
-        return None
+        raise RuntimeError(f"Design matrix not found in {output_dir} — run features stage first")
 
     print(f"Loading design matrix from {design_matrix_path}...")
 

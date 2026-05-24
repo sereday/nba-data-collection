@@ -403,8 +403,7 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
 
     files = sorted(data_dir.glob(f"*_{use_type}_player_season_stats.csv"))
     if not files:
-        print(f"  career_summary: no player_season_stats files found, skipping")
-        return
+        raise RuntimeError(f"career_summary: no player_season_stats files found in {data_dir} — run NBA_IMPORT to fetch player_season_stats")
 
     # Stats that are per-season totals and should be summed to career totals
     COUNT_COLS = ["GP", "W", "L", "MIN", "FGM", "FGA", "FG3M", "FG3A",

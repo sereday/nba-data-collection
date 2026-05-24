@@ -1,5 +1,4 @@
 import os
-import warnings
 import numpy as np
 import pandas as pd
 
@@ -26,8 +25,7 @@ def _parse_min(val):
 
 def _load_csv(path):
     if not os.path.exists(path):
-        warnings.warn(f"File not found, skipping: {path}")
-        return None
+        raise FileNotFoundError(f"Required file not found: {path}")
     return pd.read_csv(path, low_memory=False)
 
 
@@ -38,8 +36,7 @@ def _load_parquet_or_csv(base_path):
         return pd.read_parquet(parquet_path)
     if os.path.exists(csv_path):
         return pd.read_csv(csv_path, low_memory=False)
-    warnings.warn(f"No file found at {base_path}(.parquet|.csv)")
-    return None
+    raise FileNotFoundError(f"Required file not found: {base_path}(.parquet|.csv)")
 
 
 def _save(df, path, fmt):
@@ -182,8 +179,7 @@ def _run_player_impute(season_plan, data_dir, cleaned_df, output_format):
     debug_dir = os.path.join(os.path.dirname(data_dir), "debug_inspections", "impute")
 
     if cleaned_df is None or cleaned_df.empty:
-        warnings.warn("cleaned_player_data is empty or missing; skipping player impute.")
-        return
+        raise RuntimeError("cleaned_player_data is empty or missing — run clean stage first")
 
     agg_df, present_stats = _aggregate_logs(cleaned_df, group_keys_agg)
     _save_debug_sample(agg_df, os.path.join(debug_dir, "player_01_agg_logs_sample.csv"))
@@ -194,8 +190,7 @@ def _run_player_impute(season_plan, data_dir, cleaned_df, output_format):
 
     season_stats_df = _load_season_stats(season_plan, data_dir, "player_season_stats", output_format)
     if season_stats_df.empty:
-        warnings.warn("No player season stats loaded; skipping player impute.")
-        return
+        raise RuntimeError("No player season stats loaded — check season_start/season_end and season_types in job_request.json")
     ext = "parquet" if output_format == "parquet" else "csv"
     _save(season_stats_df, os.path.join(data_dir, f"player_season_stats_combined.{ext}"), output_format)
     print(f"  Saved combined player season stats ({len(season_stats_df):,} rows) → data/player_season_stats_combined.{ext}")
@@ -205,8 +200,7 @@ def _run_player_impute(season_plan, data_dir, cleaned_df, output_format):
     season_stats_df = season_stats_df[has_team_id]
 
     if season_stats_df.empty:
-        warnings.warn("No player season stats with TEAM_ID available; skipping player impute.")
-        return
+        raise RuntimeError("Player season stats loaded but none have a TEAM_ID — data quality issue")
 
     join_keys = ["PLAYER_ID", "TEAM_ID", "season", "season_type"]
     imp_df = _compute_imputed(agg_df, season_stats_df, join_keys, present_stats, debug_dir=debug_dir, label="player")
@@ -235,8 +229,7 @@ def _run_team_impute(season_plan, data_dir, output_format):
         frames.append(df)
 
     if not frames:
-        warnings.warn("No team game log files found; skipping team impute.")
-        return
+        raise RuntimeError("No team game log files found — check season_start/season_end and season_types in job_request.json")
 
     team_logs = pd.concat(frames, ignore_index=True)
 
@@ -246,8 +239,7 @@ def _run_team_impute(season_plan, data_dir, output_format):
 
     season_stats_df = _load_season_stats(season_plan, data_dir, "team_season_stats", output_format)
     if season_stats_df.empty:
-        warnings.warn("No team season stats loaded; skipping team impute.")
-        return
+        raise RuntimeError("No team season stats loaded — check season_start/season_end and season_types in job_request.json")
     _save_debug_sample(season_stats_df, os.path.join(debug_dir, "team_02_season_stats_sample.csv"))
 
     join_keys = ["TEAM_ID", "season", "season_type"]
