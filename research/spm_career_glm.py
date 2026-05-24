@@ -88,6 +88,7 @@ def run_glm(df: pd.DataFrame):
         family="gaussian",
         lambda_=0,
         compute_p_values=True,
+        remove_collinear_columns=True,
     )
     glm.train(x=present, y="combined_rating", weights_column="_weight", training_frame=h2o_frame)
 

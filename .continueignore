@@ -1,0 +1,16 @@
+data/
+results/
+research/*.csv
+research/*.xlsx
+debug/
+debug_inspections/
+mlruns/
+mlflow.db
+*.parquet
+*.csv
+*.ipynb
+*.db
+__pycache__/
+.venv/
+venv/
+patch_imports/

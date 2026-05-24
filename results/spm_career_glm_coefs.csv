@@ -1,0 +1,2 @@
+predictor,coefficient,std_error,t_stat,p_value,ci_lower,ci_upper
+const,0.28458,0.029826,9.541207,0.0,0.226104,0.343056
