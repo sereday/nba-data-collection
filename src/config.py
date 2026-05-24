@@ -43,6 +43,7 @@ def get_requested_stages(job: Dict[str, Any]) -> list[str]:
 
 
 
+
 def generate_seasons(start_season: str, end_season: str) -> list[str]:
     """Generate an inclusive season list from start to end."""
     start_year = int(start_season.split("-")[0])

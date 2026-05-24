@@ -44,6 +44,23 @@ from config import (
 )
 from cleaning import run_clean_stage
 
+_NBA_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Connection": "keep-alive",
+    "Host": "stats.nba.com",
+    "Origin": "https://www.nba.com",
+    "Referer": "https://www.nba.com/",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "x-nba-stats-origin": "stats",
+    "x-nba-stats-token": "true",
+}
+
 VALID_SEASON_TYPES = {
     "Regular": "Regular Season",
     "Regular Season": "Regular Season",
@@ -193,7 +210,8 @@ class _SharedRateState:
 
     def __init__(self, max_failures: int = 5, vpn_switch_threshold: int = 3,
                  vpn_switcher: Optional[_VpnSwitcher] = None, base_pause: float = 1.0,
-                 vpn_cooldown: int = 0, pause_failure_cap: float = 0.0):
+                 vpn_cooldown: int = 0, pause_failure_cap: float = 0.0,
+                 cumulative_abort: bool = True):
         self._lock = threading.Lock()
         self.cons_failures = 0.0
         self.max_failures = max_failures
@@ -209,6 +227,7 @@ class _SharedRateState:
         self._pause_failure_cap = pause_failure_cap  # cap cons_failures in exponent (0 = no cap)
         self._vpn_successes = 0
         self._home_successes = 0
+        self._cumulative_abort = cumulative_abort  # False disables total_failures > total_successes guard
 
     def sleep(self, seconds: float) -> None:
         """Success-path sleep, interruptible if a backoff fires or abort triggers."""
@@ -285,7 +304,7 @@ class _SharedRateState:
 
         with self._lock:
             self._total_failures += 1
-            if self._total_failures > self._total_successes and self._vpn_switcher is None:
+            if self._cumulative_abort and self._total_failures > self._total_successes and self._vpn_switcher is None:
                 self._aborted = True
                 print(
                     f"\nABORT: {self._total_failures} cumulative failures exceed "
@@ -460,6 +479,7 @@ def fetch_league_game_log(season: str, season_type: str, player_or_team: str) ->
             season_type_all_star=api_season_type,
             player_or_team_abbreviation=player_or_team,
             timeout=60,
+            headers=_NBA_HEADERS,
         )
         df = log.get_data_frames()[0]
         print(f"  Retrieved {len(df):,} records")
@@ -480,6 +500,7 @@ def fetch_player_bio_data(season: str, season_type: str) -> Optional[pd.DataFram
             season_type_all_star=api_season_type,
             per_mode_simple="Totals",
             timeout=60,
+            headers=_NBA_HEADERS,
         )
         df = log.get_data_frames()[0]
         print(f"  Retrieved {len(df):,} records")
@@ -490,10 +511,14 @@ def fetch_player_bio_data(season: str, season_type: str) -> Optional[pd.DataFram
 
 
 def fetch_roster_data(season: str, output_dir: Optional[Path] = None, base_pause: float = 6.0,
-                      shared: Optional[_SharedRateState] = None) -> Optional[pd.DataFrame]:
+                      shared: Optional[_SharedRateState] = None,
+                      max_retry_passes: int = 2) -> Optional[pd.DataFrame]:
     """Fetch roster data with position for every team in the season via CommonTeamRoster.
 
     Team IDs are sourced from already-saved team game files in output_dir.
+    Each team's result is cached to roster_cache/{season}/{team_id}.csv so restarts
+    skip already-fetched teams regardless of overwrite. Failed teams are retried
+    up to max_retry_passes additional times with a longer initial wait.
     Falls back to PlayerIndex if no team files are available (no position data).
     """
     print(f"Fetching rosters for {season}...")
@@ -513,25 +538,71 @@ def fetch_roster_data(season: str, output_dir: Optional[Path] = None, base_pause
         team_ids = sorted(set(team_ids))
 
     if team_ids:
+        cache_dir = (output_dir / "roster_cache" / season) if output_dir is not None else None
         print(f"  Fetching CommonTeamRoster for {len(team_ids)} teams...")
-        frames = []
-        aborted = False
-        for i, team_id in enumerate(team_ids):
-            if shared is not None:
+
+        def _fetch_team_pass(ids_to_fetch: list, pass_label: str, pre_wait: float = 0.0) -> tuple[list, list, bool]:
+            """Fetch one pass over ids_to_fetch. Returns (frames, failed, aborted)."""
+            frames_out: list[pd.DataFrame] = []
+            failed_out: list[int] = []
+            aborted_out = False
+            if pre_wait > 0:
+                print(f"  {pass_label}: waiting {pre_wait:.0f}s before retry pass...")
+                time.sleep(pre_wait)
+            for i, team_id in enumerate(ids_to_fetch):
+                # Per-team cache: skip if already fetched
+                if cache_dir is not None:
+                    cache_file = cache_dir / f"{team_id}.csv"
+                    if cache_file.exists():
+                        try:
+                            df_cached = pd.read_csv(cache_file)
+                            if len(df_cached) > 0:
+                                frames_out.append(df_cached)
+                                print(f"  {pass_label} team {team_id} ({i+1}/{len(ids_to_fetch)}): cached ({len(df_cached)} players)")
+                                continue
+                        except Exception:
+                            pass  # corrupt cache — re-fetch
+
+                if shared is not None:
+                    try:
+                        shared.check_pause()
+                    except _AbortError as e:
+                        print(f"  Roster fetch aborted: {e}")
+                        aborted_out = True
+                        failed_out.extend(ids_to_fetch[i:])
+                        break
                 try:
-                    shared.check_pause()
+                    print(f"  {pass_label} team {team_id} ({i+1}/{len(ids_to_fetch)}): fetching...")
+                    df_r = CommonTeamRoster(team_id=team_id, season=season, timeout=60, headers=_NBA_HEADERS).get_data_frames()[0]
+                    if df_r is not None and len(df_r) > 0:
+                        if cache_dir is not None:
+                            cache_dir.mkdir(parents=True, exist_ok=True)
+                            df_r.to_csv(cache_dir / f"{team_id}.csv", index=False)
+                        frames_out.append(df_r)
+                        print(f"  {pass_label} team {team_id} ({i+1}/{len(ids_to_fetch)}): ok ({len(df_r)} players)")
+                        if shared is not None:
+                            shared.report_success(pause=base_pause)
+                    else:
+                        print(f"  {pass_label} team {team_id} ({i+1}/{len(ids_to_fetch)}): empty response")
+                        failed_out.append(team_id)
+                        if shared is not None:
+                            try:
+                                pause, is_new = shared.report_failure()
+                                if is_new and pause > 0:
+                                    print(f"    Backing off {pause:.1f}s ({shared.cons_failures} consecutive)")
+                            except _AbortError as e:
+                                print(f"  Roster fetch aborted: {e}")
+                                aborted_out = True
+                                failed_out.extend(ids_to_fetch[i+1:])
+                                break
                 except _AbortError as e:
                     print(f"  Roster fetch aborted: {e}")
-                    aborted = True
+                    aborted_out = True
+                    failed_out.extend(ids_to_fetch[i:])
                     break
-            try:
-                df_r = CommonTeamRoster(team_id=team_id, season=season, timeout=60).get_data_frames()[0]
-                if df_r is not None and len(df_r) > 0:
-                    frames.append(df_r)
-                    if shared is not None:
-                        shared.report_success(pause=base_pause)
-                else:
-                    print(f"  roster team {team_id}: empty response")
+                except Exception as exc:
+                    print(f"  {pass_label} team {team_id} ({i+1}/{len(ids_to_fetch)}): exception: {exc}")
+                    failed_out.append(team_id)
                     if shared is not None:
                         try:
                             pause, is_new = shared.report_failure()
@@ -539,31 +610,30 @@ def fetch_roster_data(season: str, output_dir: Optional[Path] = None, base_pause
                                 print(f"    Backing off {pause:.1f}s ({shared.cons_failures} consecutive)")
                         except _AbortError as e:
                             print(f"  Roster fetch aborted: {e}")
-                            aborted = True
+                            aborted_out = True
+                            failed_out.extend(ids_to_fetch[i+1:])
                             break
-            except _AbortError as e:
-                print(f"  Roster fetch aborted: {e}")
-                aborted = True
-                break
-            except Exception as exc:
-                print(f"  roster team {team_id}: exception: {exc}")
-                if shared is not None:
-                    try:
-                        pause, is_new = shared.report_failure()
-                        if is_new and pause > 0:
-                            print(f"    Backing off {pause:.1f}s ({shared.cons_failures} consecutive)")
-                    except _AbortError as e:
-                        print(f"  Roster fetch aborted: {e}")
-                        aborted = True
-                        break
-            if not aborted and i < len(team_ids) - 1:
-                if shared is not None:
-                    shared.sleep(base_pause)
-                else:
-                    time.sleep(base_pause)
+                if not aborted_out and i < len(ids_to_fetch) - 1:
+                    if shared is not None:
+                        shared.sleep(base_pause)
+                    else:
+                        time.sleep(base_pause)
+            return frames_out, failed_out, aborted_out
 
-        if frames:
-            df = pd.concat(frames, ignore_index=True)
+        all_frames, failed, aborted = _fetch_team_pass(team_ids, "roster")
+
+        for retry_num in range(1, max_retry_passes + 1):
+            if not failed or aborted:
+                break
+            print(f"  Retrying {len(failed)} failed team(s) (pass {retry_num}/{max_retry_passes})...")
+            retry_frames, failed, aborted = _fetch_team_pass(failed, f"retry{retry_num}", pre_wait=base_pause * 3)
+            all_frames.extend(retry_frames)
+
+        if failed:
+            print(f"  Warning: {len(failed)} team(s) failed after all retry passes: {failed}")
+
+        if all_frames:
+            df = pd.concat(all_frames, ignore_index=True)
             print(f"  Retrieved {len(df):,} roster records ({df['PLAYER_ID'].nunique()} unique players)")
             return df
         if aborted:
@@ -572,7 +642,7 @@ def fetch_roster_data(season: str, output_dir: Optional[Path] = None, base_pause
     # Fallback: PlayerIndex (incomplete for historical seasons — no POSITION)
     print(f"  No team files found, falling back to PlayerIndex (may be incomplete for historical seasons)")
     try:
-        result = PlayerIndex(season=season, timeout=60)
+        result = PlayerIndex(season=season, timeout=60, headers=_NBA_HEADERS)
         df = result.get_data_frames()[0]
         df = df.rename(columns={"PERSON_ID": "PLAYER_ID"})
         print(f"  Retrieved {len(df):,} roster records")
@@ -599,6 +669,7 @@ def fetch_player_season_stats(season: str, season_type: str) -> Optional[pd.Data
                 per_mode48="Totals",
                 stat_category_abbreviation="PTS",
                 timeout=60,
+                headers=_NBA_HEADERS,
             )
         else:
             stats = LeagueDashPlayerStats(
@@ -606,6 +677,7 @@ def fetch_player_season_stats(season: str, season_type: str) -> Optional[pd.Data
                 season_type_all_star=api_season_type,
                 per_mode_detailed="Totals",
                 timeout=60,
+                headers=_NBA_HEADERS,
             )
         df = stats.get_data_frames()[0]
         if use_leaders:
@@ -628,6 +700,7 @@ def fetch_team_season_stats(season: str, season_type: str) -> Optional[pd.DataFr
             season_type_all_star=api_season_type,
             per_mode_detailed="Totals",
             timeout=60,
+            headers=_NBA_HEADERS,
         )
         df = stats.get_data_frames()[0]
         print(f"  Retrieved {len(df):,} team season records")
@@ -670,6 +743,7 @@ def fetch_boxscore_quarters(game_id: str, timeout: int = 15) -> Optional[pd.Data
                 start_period=str(period),
                 end_period=str(period),
                 timeout=timeout,
+                headers=_NBA_HEADERS,
             )
             df = result.get_data_frames()[0]
             if df.empty:
@@ -693,7 +767,7 @@ def fetch_game_level_data(game_id: str, data_type: str, timeout: int = 15) -> Op
 
     endpoint_class, _ = GAME_LEVEL_DATA_TYPES[data_type]
     try:
-        result = endpoint_class(game_id=game_id, timeout=timeout)
+        result = endpoint_class(game_id=game_id, timeout=timeout, headers=_NBA_HEADERS)
         if data_type == "game_rotation":
             tables = [df for df in result.get_data_frames() if not df.empty]
             return pd.concat(tables, ignore_index=True) if tables else None
@@ -786,6 +860,7 @@ def _run_season_game_level(
                         start_period=str(period),
                         end_period=str(period),
                         timeout=local.current_timeout(min_timeout),
+                        headers=_NBA_HEADERS,
                     )
                     df = result.get_data_frames()[0]
                     duration = time.time() - t0
@@ -902,7 +977,9 @@ def run_import_stage(job: Dict[str, Any], overwrite: bool = False) -> None:
 
     missing_log = output_dir.parent / "import_missing.csv"
     max_failures = int(job.get("max_failures", 5))
-    season_shared = _SharedRateState(max_failures=max_failures, base_pause=base_pause)
+    # cumulative_abort=False: roster fetching is slow and throttle-prone; rely on
+    # consecutive-failure limit (max_failures) rather than total ratio abort.
+    season_shared = _SharedRateState(max_failures=max_failures, base_pause=base_pause, cumulative_abort=False)
 
     for season in seasons:
         season_year = int(season[:4])

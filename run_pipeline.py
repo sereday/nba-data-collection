@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from collection import main
-from config import load_job_request, get_skipped_stages
+from config import load_job_request
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,11 +31,7 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         help="Pipeline stages to execute, e.g. collect.",
     )
-    parser.add_argument(
-        "--skip-stages",
-        nargs="+",
-        help="Pipeline stages to skip, e.g. clean.",
-    )
+
     parser.add_argument(
         "--overwrite",
         action="store_true",
@@ -47,7 +43,7 @@ def parse_args() -> argparse.Namespace:
 
 def _check_run_name(job: dict) -> None:
     """Warn and prompt if GPM will run with an already-used run_name."""
-    if "gpm" in get_skipped_stages(job):
+    if "gpm" not in job.get("stages", []):
         return
     run_name = job.get("run_name", "").strip()
     if not run_name:
@@ -81,8 +77,7 @@ if __name__ == "__main__":
 
     if args.stages:
         job["stages"] = args.stages
-    if args.skip_stages:
-        job["skip_stages"] = args.skip_stages
+
     if args.overwrite:
         job["overwrite"] = True
 

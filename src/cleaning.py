@@ -90,11 +90,11 @@ def run_clean_stage(job: Dict[str, Any]) -> None:
         return
 
     # Concatenate all player data across seasons and types
-    player_df = pd.concat(all_player_dfs, ignore_index=True)
+    player_df = pd.concat([d for d in all_player_dfs if not d.empty], ignore_index=True)
 
     # Concatenate all roster data
     if all_roster_dfs:
-        roster_df = pd.concat(all_roster_dfs, ignore_index=True)
+        roster_df = pd.concat([d for d in all_roster_dfs if not d.empty], ignore_index=True)
         # Join on PLAYER_ID + season to avoid fan-out when a player has roster records
         # from multiple seasons (each game would otherwise match every season's roster row).
         player_df = player_df.merge(roster_df, on=['PLAYER_ID', 'season'], how='left', suffixes=('', '_roster'))
@@ -108,27 +108,27 @@ def run_clean_stage(job: Dict[str, Any]) -> None:
 
     # Keep bio data available but don't join it to player data
     if all_bio_dfs:
-        bio_df = pd.concat(all_bio_dfs, ignore_index=True)
+        bio_df = pd.concat([d for d in all_bio_dfs if not d.empty], ignore_index=True)
         print(f"Bio data available with {len(bio_df)} records (not joined to player data)")
     else:
         print("No bio data found.")
 
     # Concatenate season stats data
     if all_player_season_dfs:
-        player_season_df = pd.concat(all_player_season_dfs, ignore_index=True)
+        player_season_df = pd.concat([d for d in all_player_season_dfs if not d.empty], ignore_index=True)
         print(f"Player season stats available with {len(player_season_df)} records")
     else:
         print("No player season stats found.")
 
     if all_team_season_dfs:
-        team_season_df = pd.concat(all_team_season_dfs, ignore_index=True)
+        team_season_df = pd.concat([d for d in all_team_season_dfs if not d.empty], ignore_index=True)
         print(f"Team season stats available with {len(team_season_df)} records")
     else:
         print("No team season stats found.")
 
     # Concatenate all team data
     if all_team_dfs:
-        team_df = pd.concat(all_team_dfs, ignore_index=True)
+        team_df = pd.concat([d for d in all_team_dfs if not d.empty], ignore_index=True)
 
         # Create opp_id map
         team_grouped = team_df.groupby('GAME_ID')['TEAM_ID'].agg(['min', 'max']).reset_index()
@@ -167,151 +167,3 @@ def run_clean_stage(job: Dict[str, Any]) -> None:
 
     # Save the cleaned data as both parquet (pipeline/git) and csv (validation)
     save_dataframe(player_df, output_dir / "cleaned_player_data")
-
-    results_dir = output_dir.parent / "results"
-    _build_counterpart_stats(player_df, output_dir, results_dir)
-
-
-def _parse_min_val(val) -> float:
-    """Parse a MIN value that may be 'MM:SS' string or a plain float."""
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return 0.0
-    s = str(val).strip()
-    if s in ("", "<NA>", "nan"):
-        return 0.0
-    if ":" in s:
-        try:
-            parts = s.split(":")
-            return int(parts[0]) + int(parts[1]) / 60.0
-        except (ValueError, IndexError):
-            return 0.0
-    try:
-        return float(s)
-    except ValueError:
-        return 0.0
-
-
-def _build_counterpart_stats(player_df: pd.DataFrame, output_dir: Path, results_dir: Path) -> None:
-    """
-    For each player-game, join to opponent players at the same POSITION and record their stats.
-
-    Saves three outputs:
-    - data/counterpart_game_stats (.parquet + .csv): one row per player-counterpart-game pair
-    - results/counterpart_season_stats.csv: aggregated per player × season × season_type
-    - data/counterpart_career_stats (.parquet + .csv): aggregated across full career (joined to
-      career_stats by _build_career_summary in features.py)
-    """
-    STAT_COLS = ["MIN", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA",
-                 "OREB", "DREB", "REB", "AST", "STL", "BLK", "TOV", "PF", "PTS", "PLUS_MINUS"]
-
-    required = {"PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "GAME_ID", "season", "season_type", "POSITION"}
-    missing = required - set(player_df.columns)
-    if missing:
-        print(f"  counterpart_stats: missing columns {missing}, skipping")
-        return
-
-    # Keep only rows with a non-null, non-empty position
-    has_pos = player_df[
-        player_df["POSITION"].notna() &
-        (~player_df["POSITION"].astype(str).isin(["", "<NA>", "nan", "None"]))
-    ].copy()
-
-    # Normalize to primary position (e.g. "G-F" → "G") for broader matching
-    has_pos["POSITION"] = has_pos["POSITION"].astype(str).str.split("-").str[0].str.strip()
-
-    # Checkpoint 1: position coverage by season — tells you immediately which eras are dark
-    coverage = (
-        player_df.groupby(["season", "season_type"])
-        .apply(lambda g: pd.Series({
-            "total_rows": len(g),
-            "rows_with_position": g["POSITION"].notna().sum(),
-        }), include_groups=False)
-        .reset_index()
-    )
-    coverage["pct_with_position"] = (coverage["rows_with_position"] / coverage["total_rows"] * 100).round(1)
-    results_dir.mkdir(parents=True, exist_ok=True)
-    coverage.to_csv(results_dir / "counterpart_position_coverage.csv", index=False)
-    print(f"  counterpart_stats: position coverage saved → {results_dir}/counterpart_position_coverage.csv")
-
-    if len(has_pos) == 0:
-        print("  counterpart_stats: no records with position data, skipping")
-        return
-
-    print(f"  counterpart_stats: {len(has_pos):,} player-game records with position data")
-
-    available_stats = [c for c in STAT_COLS if c in has_pos.columns]
-
-    for col in available_stats:
-        if col == "MIN":
-            has_pos[col] = has_pos[col].apply(_parse_min_val)
-        else:
-            has_pos[col] = pd.to_numeric(has_pos[col], errors="coerce").fillna(0)
-
-    id_cols   = ["PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "GAME_ID", "season", "season_type", "POSITION"]
-    left      = has_pos[id_cols + available_stats].copy()
-
-    cntr_stat_cols = [f"cntr_{s}" for s in available_stats]
-    right = (
-        left[["PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "GAME_ID", "POSITION"] + available_stats]
-        .rename(columns={
-            "PLAYER_ID":   "cntr_PLAYER_ID",
-            "PLAYER_NAME": "cntr_PLAYER_NAME",
-            "TEAM_ID":     "cntr_TEAM_ID",
-            **{s: f"cntr_{s}" for s in available_stats},
-        })
-    )
-
-    # Join on GAME_ID + POSITION; keep only cross-team pairs
-    merged = left.merge(right, on=["GAME_ID", "POSITION"])
-    merged = merged[merged["TEAM_ID"] != merged["cntr_TEAM_ID"]].copy()
-    merged = merged.drop(columns=["cntr_TEAM_ID"])
-
-    if len(merged) == 0:
-        print("  counterpart_stats: no cross-team position matches found, skipping")
-        return
-
-    print(f"  counterpart_stats: {len(merged):,} player-counterpart game pairs")
-    save_dataframe(merged, output_dir / "counterpart_game_stats")
-
-    # --- Season-level aggregation ---
-    agg_dict = {col: (col, "sum") for col in cntr_stat_cols}
-    agg_dict["cntr_games"] = ("cntr_PLAYER_ID", "count")
-    season_agg = (
-        merged
-        .groupby(["PLAYER_ID", "PLAYER_NAME", "season", "season_type", "POSITION"])
-        .agg(**agg_dict)
-        .reset_index()
-    )
-    for col in cntr_stat_cols:
-        season_agg[f"{col}_pg"] = (season_agg[col] / season_agg["cntr_games"]).round(3)
-
-    season_agg = season_agg.sort_values(["season", "season_type", "PLAYER_ID"]).reset_index(drop=True)
-    results_dir.mkdir(parents=True, exist_ok=True)
-    season_agg.to_csv(results_dir / "counterpart_season_stats.csv", index=False)
-    print(f"  counterpart_stats: season-level ({len(season_agg):,} rows) → {results_dir}/counterpart_season_stats.csv")
-
-    # --- Career-level aggregation ---
-    career_agg = (
-        merged
-        .groupby("PLAYER_ID")
-        .agg(**agg_dict)
-        .reset_index()
-    )
-    for col in cntr_stat_cols:
-        career_agg[f"{col}_pg"] = (career_agg[col] / career_agg["cntr_games"]).round(3)
-
-    career_agg["PLAYER_ID"] = career_agg["PLAYER_ID"].astype(str)
-    save_dataframe(career_agg, output_dir / "counterpart_career_stats")
-    print(f"  counterpart_stats: career-level ({len(career_agg):,} players) → {output_dir}/counterpart_career_stats")
-
-    # Checkpoint 2: players in game data but absent from counterpart career stats
-    all_players = (
-        player_df.groupby(["PLAYER_ID", "PLAYER_NAME"])
-        .agg(total_games=("GAME_ID", "nunique"), seasons=("season", "nunique"))
-        .reset_index()
-    )
-    all_players["PLAYER_ID"] = all_players["PLAYER_ID"].astype(str)
-    missing_cntr = all_players[~all_players["PLAYER_ID"].isin(career_agg["PLAYER_ID"])].copy()
-    missing_cntr = missing_cntr.sort_values("total_games", ascending=False)
-    missing_cntr.to_csv(results_dir / "counterpart_coverage_missing.csv", index=False)
-    print(f"  counterpart_stats: {len(missing_cntr):,} players with no counterpart data → {results_dir}/counterpart_coverage_missing.csv")

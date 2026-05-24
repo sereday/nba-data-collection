@@ -3,7 +3,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from config import build_season_plan, get_output_directory, get_output_format, get_skipped_stages, save_dataframe
+from config import build_season_plan, get_output_directory, get_output_format, save_dataframe
 
 IMPUTABLE_STATS = ["MIN", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "OREB", "DREB", "REB", "AST", "STL", "BLK", "TOV", "PF", "PTS"]
 
@@ -262,10 +262,6 @@ def _run_team_impute(season_plan, data_dir, output_format):
 
 
 def run_impute_stage(job):
-    if "impute" in get_skipped_stages(job):
-        print("Skipping impute stage.")
-        return
-
     seasons = build_season_plan(job)
     season_types = list(job.get("season_types", []))
     season_plan = [(s, st) for s in seasons for st in season_types]
