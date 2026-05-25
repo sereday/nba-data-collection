@@ -348,7 +348,7 @@ def _compute_player_prior_features(player_df: pd.DataFrame, prior_features: list
 
 
 def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFrame,
-                         h2o, H2OGeneralizedLinearEstimator) -> pd.DataFrame:
+                         h2o, H2OGeneralizedLinearEstimator) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """
     Intermediate GLM on prior features → per-player PM_pred → per-game pm_pred_offset.
 
@@ -357,7 +357,7 @@ def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFr
     is team_pts. The resulting coefficients define PM_pred per player, which is
     summed across qualifying players to form the offset column.
 
-    Returns design_df with 'pm_pred_offset' column added.
+    Returns (design_df with 'pm_pred_offset' column, prior_df with per-player PM_pred).
     """
     prior_features = job.get("prior_features", ["lnoddMPG"])
     mpg_cap = float(job.get("prior_mpg_cap", 30))
@@ -366,7 +366,7 @@ def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFr
 
     if off_def_split:
         print("  Prior offset not yet implemented for off_def_split=True — skipping")
-        return design_df
+        return design_df, None
 
     print(f"  Prior offset: features={prior_features}, mpg_cap={mpg_cap}, gp_cap={gp_cap}")
 
@@ -434,7 +434,7 @@ def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFr
     s = pd.Series(offset)
     print(f"  pm_pred_offset: mean={s.mean():.3f}, std={s.std():.3f}, range=[{s.min():.3f}, {s.max():.3f}]")
 
-    return design_df
+    return design_df, prior_df
 
 
 def run_gpm_stage(job) -> dict | None:
@@ -464,6 +464,7 @@ def run_gpm_stage(job) -> dict | None:
         return None
 
     use_prior = bool(job.get("use_prior", False))
+    prior_df = None
 
     summary = None
     try:
@@ -481,7 +482,7 @@ def run_gpm_stage(job) -> dict | None:
             else:
                 raise RuntimeError("No player data found for prior computation — run impute or clean stage")
 
-            design_df = _build_prior_offset(job, design_df, player_prior_df, h2o, H2OGeneralizedLinearEstimator)
+            design_df, prior_df = _build_prior_offset(job, design_df, player_prior_df, h2o, H2OGeneralizedLinearEstimator)
             print("Converting to H2O frame...")
             h2o_frame = h2o.H2OFrame(design_df)
         else:
@@ -567,6 +568,12 @@ def run_gpm_stage(job) -> dict | None:
             if "player_name" in results.columns and "PLAYER_NAME" in career.columns:
                 career = career.drop(columns=["PLAYER_NAME"])
             results = results.merge(career, left_on="player_id", right_on="PLAYER_ID", how="left").drop(columns=["PLAYER_ID"])
+
+        # Join prior PM_pred per player
+        if prior_df is not None and "PM_pred" in prior_df.columns:
+            pm_col = prior_df[["PLAYER_ID", "PM_pred"]].copy()
+            pm_col["PLAYER_ID"] = pm_col["PLAYER_ID"].astype(str)
+            results = results.merge(pm_col, left_on="player_id", right_on="PLAYER_ID", how="left").drop(columns=["PLAYER_ID"])
 
         # Enrich with RAPM metrics
         results, metrics = _run_rapm_validate(job, results)
