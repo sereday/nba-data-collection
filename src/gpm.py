@@ -223,7 +223,24 @@ def _log_to_mlflow(job: dict, summary: dict) -> str | None:
     if tracking_uri:
         mlflow.set_tracking_uri(tracking_uri)
 
-    mlflow.set_experiment(job.get("mlflow_experiment", "nba-gpm"))
+    try:
+        mlflow.set_experiment(job.get("mlflow_experiment", "nba-gpm"))
+    except Exception as e:
+        if "out-of-date database schema" in str(e) and tracking_uri:
+            import subprocess
+            print("  MLflow schema out of date — attempting upgrade...")
+            result = subprocess.run(["mlflow", "db", "upgrade", tracking_uri], capture_output=True, text=True)
+            if result.returncode != 0:
+                # Migration chain broken (old revision unknown) — reset the db
+                import re as _re
+                db_path = _re.sub(r"^sqlite:///", "", tracking_uri)
+                if db_path and not db_path.startswith("http"):
+                    import os as _os
+                    _os.rename(db_path, db_path + ".old")
+                    print(f"  MLflow upgrade failed — reset {db_path} (old copy kept as .old)")
+            mlflow.set_experiment(job.get("mlflow_experiment", "nba-gpm"))
+        else:
+            raise
 
     p = summary.get("params", {})
     custom_name = job.get("run_name", "").strip()
@@ -426,21 +443,15 @@ def run_gpm_stage(job) -> dict | None:
 
         # CV metrics (only present when nfolds > 0)
         nfolds = glm_kwargs.get("nfolds", 0)
-        print(f"\n[DEBUG] nfolds={nfolds}, glm_kwargs keys: {list(glm_kwargs.keys())}")
         if nfolds and int(nfolds) > 0:
             try:
                 cv_m = glm.cross_validation_metrics()
-                print(f"[DEBUG] cross_validation_metrics() returned: {cv_m}")
                 metrics["cv_rmse"] = round(float(cv_m.rmse()), 4)
                 metrics["cv_r2"]   = round(float(cv_m.r2()),   4)
                 metrics["cv_mae"]  = round(float(cv_m.mae()),  4)
                 print(f"CV RMSE: {metrics['cv_rmse']:.4f}  R²: {metrics['cv_r2']:.4f}  MAE: {metrics['cv_mae']:.4f}")
             except Exception as e:
-                import traceback
                 print(f"  CV metrics unavailable: {e}")
-                print(traceback.format_exc())
-        else:
-            print(f"[DEBUG] skipping CV metrics — nfolds not > 0")
 
         disp_name = name_col + ["player_id"]
         if off_def_split:

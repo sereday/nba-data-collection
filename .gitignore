@@ -9,6 +9,7 @@ ping_log.csv
 
 # MLflow
 mlflow.db
+mlflow.db.old
 mlruns/
 
 # Google service account credentials
