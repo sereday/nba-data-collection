@@ -350,57 +350,59 @@ def _compute_player_prior_features(player_df: pd.DataFrame, prior_features: list
 def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFrame,
                          h2o, H2OGeneralizedLinearEstimator) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """
-    Intermediate GLM on prior features → per-player PM_pred → per-game pm_pred_offset.
+    Train a player-level prior GLM (lnoddMPG → combined_rating) on an external results
+    file, score current-run players, then assemble a per-game pm_pred_offset column.
 
-    Trains a game-level GLM where the predictors are aggregated prior features
-    (e.g. sum of lnoddMPG for home qualifying players minus road) and the target
-    is team_pts. The resulting coefficients define PM_pred per player, which is
-    summed across qualifying players to form the offset column.
+    Prior training: fits prior features against combined_rating from prior_file.
+    Prior scoring: applies fitted coefficients (no intercept) to current-run player features.
+    Offset assembly: per-game offset = Σ(PM_pred × design_value) via matrix multiply.
 
-    Returns (design_df with 'pm_pred_offset' column, prior_df with per-player PM_pred).
+    Returns (design_df with 'pm_pred_offset' column, scored current-player DataFrame).
     """
     prior_features = job.get("prior_features", ["lnoddMPG"])
     mpg_cap = float(job.get("prior_mpg_cap", 30))
     gp_cap = int(job.get("prior_gp_cap", 400))
     off_def_split = bool(job.get("off_def_split", True))
+    prior_file = job.get("prior_file", "gpm_results_all_players_noprior.csv")
 
     if off_def_split:
         print("  Prior offset not yet implemented for off_def_split=True — skipping")
         return design_df, None
 
-    print(f"  Prior offset: features={prior_features}, mpg_cap={mpg_cap}, gp_cap={gp_cap}")
+    prior_path = Path(prior_file) if os.path.isabs(prior_file) else _ROOT / "results" / prior_file
+    if not prior_path.exists():
+        raise RuntimeError(f"Prior file not found: {prior_path} — set prior_file in job_request.json")
 
-    prior_df = _compute_player_prior_features(player_df, prior_features, mpg_cap, gp_cap)
-    prior_lookup = prior_df.set_index("PLAYER_ID")
+    print(f"  Prior offset: file={prior_path.name}, features={prior_features}, mpg_cap={mpg_cap}, gp_cap={gp_cap}")
 
-    p_cols = [c for c in design_df.columns if c.startswith("P_")]
-    if not p_cols:
-        raise RuntimeError("No P_ columns in design matrix — prior offset requires off_def_split=False")
+    # --- load and prepare prior training data ---
+    prior_file_df = pd.read_csv(prior_path)
+    for col in ("player_id", "career_mpg", "combined_rating"):
+        if col not in prior_file_df.columns:
+            raise RuntimeError(f"Prior file missing required column '{col}': {prior_path}")
 
-    player_ids = [col[2:] for col in p_cols]
-    player_matrix = design_df[p_cols].values  # (n_games, n_players)
+    mpg = prior_file_df["career_mpg"].clip(lower=0.1, upper=mpg_cap - 0.1)
+    prior_file_df["lnoddMPG"] = np.log(mpg / (48.5 - mpg))
 
-    # Game-level aggregate: player_matrix @ feature_vector
-    feat_cols_used = []
-    game_prior = {}
-    for feat in prior_features:
-        if feat not in prior_lookup.columns:
-            print(f"  WARNING: '{feat}' not available — skipping")
-            continue
-        feat_vector = np.array([prior_lookup[feat].get(pid, 0.0) for pid in player_ids])
-        game_prior[feat] = player_matrix @ feat_vector
-        feat_cols_used.append(feat)
+    if "ln_gp" in prior_features:
+        gp_col = next((c for c in ("career_gp", "games_played", "qualified_games")
+                       if c in prior_file_df.columns), None)
+        if gp_col:
+            prior_file_df["ln_gp"] = np.log(prior_file_df[gp_col].clip(lower=1, upper=gp_cap))
+        else:
+            print("  WARNING: ln_gp requested but no GP column found in prior file — dropping ln_gp")
 
+    feat_cols_used = [f for f in prior_features if f in prior_file_df.columns]
     if not feat_cols_used:
-        raise RuntimeError("No prior features could be computed — check player data and prior_features config")
+        raise RuntimeError("No prior features available in prior file — check prior_features config")
 
-    prior_train = pd.DataFrame(game_prior)
-    prior_train["team_pts"] = design_df["team_pts"].values
-    prior_train = prior_train.dropna()
+    train_df = prior_file_df[feat_cols_used + ["combined_rating"]].dropna()
+    print(f"  Prior training rows: {len(train_df)}")
 
-    h2o_prior = h2o.H2OFrame(prior_train)
-    if h2o_prior["team_pts"].isfactor()[0]:
-        h2o_prior["team_pts"] = h2o_prior["team_pts"].asnumeric()
+    # --- train intermediate GLM: prior features → combined_rating ---
+    h2o_prior = h2o.H2OFrame(train_df)
+    if h2o_prior["combined_rating"].isfactor()[0]:
+        h2o_prior["combined_rating"] = h2o_prior["combined_rating"].asnumeric()
 
     prior_glm = H2OGeneralizedLinearEstimator(
         family="gaussian",
@@ -411,30 +413,49 @@ def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFr
         remove_collinear_columns=True,
     )
     print("  Training prior GLM...")
-    prior_glm.train(x=feat_cols_used, y="team_pts", training_frame=h2o_prior)
+    prior_glm.train(x=feat_cols_used, y="combined_rating", training_frame=h2o_prior)
 
     coefs = prior_glm.coef()
     print(f"  Prior coefs: { {k: round(v, 4) for k, v in coefs.items() if k != 'Intercept'} }")
 
-    # Score each player: PM_pred = Σ(coef[feat] × feat_value[player])
-    prior_df = prior_df.copy()
-    prior_df["PM_pred"] = sum(
-        coefs.get(feat, 0.0) * prior_df[feat]
+    # --- score current-run players (no intercept — keeps offset zero-centred per lineup) ---
+    current_df = _compute_player_prior_features(player_df, prior_features, mpg_cap, gp_cap)
+    current_df["PM_pred"] = sum(
+        coefs.get(feat, 0.0) * current_df[feat]
         for feat in feat_cols_used
-        if feat in prior_df.columns
+        if feat in current_df.columns
     )
-    pm_pred_lookup = prior_df.set_index("PLAYER_ID")["PM_pred"]
+    pm_pred_lookup = current_df.set_index("PLAYER_ID")["PM_pred"]
 
-    # Per-game offset: player_matrix @ pm_pred_vector
-    pm_pred_vector = np.array([pm_pred_lookup.get(pid, 0.0) for pid in player_ids])
-    offset = player_matrix @ pm_pred_vector
+    # --- assemble per-game offset via matrix multiply ---
+    p_cols = [c for c in design_df.columns if c.startswith("P_")]
+    if not p_cols:
+        raise RuntimeError("No P_ columns in design matrix — prior offset requires off_def_split=False")
+
+    player_ids = [col[2:] for col in p_cols]
+
+    nan_pred = current_df["PM_pred"].isna().sum()
+    if nan_pred > 0:
+        bad = current_df[current_df["PM_pred"].isna()]["PLAYER_ID"].tolist()
+        raise RuntimeError(f"{nan_pred} players have NaN PM_pred (bad career_mpg?): {bad[:10]}")
+
+    missing = [pid for pid in player_ids if pid not in pm_pred_lookup.index]
+    if missing:
+        raise RuntimeError(
+            f"{len(missing)} player(s) in design matrix have no PM_pred entry "
+            f"— player data may not cover all seasons in the design matrix.\n"
+            f"  First missing: {missing[:10]}"
+        )
+
+    pm_pred_vector = np.array([pm_pred_lookup[pid] for pid in player_ids])
+    offset = design_df[p_cols].values @ pm_pred_vector
 
     design_df = design_df.copy()
     design_df["pm_pred_offset"] = offset
     s = pd.Series(offset)
     print(f"  pm_pred_offset: mean={s.mean():.3f}, std={s.std():.3f}, range=[{s.min():.3f}, {s.max():.3f}]")
 
-    return design_df, prior_df
+    return design_df, current_df
 
 
 def run_gpm_stage(job) -> dict | None:

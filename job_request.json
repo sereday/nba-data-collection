@@ -44,6 +44,8 @@
   "── SECTION: GPM PARAMETERS ─────────────────────────────────": "",
   "use_prior": false,
   "use_prior__note": "true = compute an intermediate prior prediction and use it as a GLM offset",
+  "prior_file": "gpm_results_all_players_noprior.csv",
+  "prior_file__note": "CSV in results/ (or absolute path) used to train the prior model; must have player_id, career_mpg, combined_rating columns",
   "prior_features": ["lnoddMPG"],
   "prior_features__note": "player-level features for the prior model: 'lnoddMPG' = ln(mpg/(48.5-mpg)), 'ln_gp' = ln(games_played capped at prior_gp_cap)",
   "prior_mpg_cap": 30,
