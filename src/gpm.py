@@ -309,6 +309,134 @@ def _log_to_mlflow(job: dict, summary: dict) -> str | None:
 
 
 
+def _parse_min_float(val) -> float:
+    if pd.isna(val):
+        return np.nan
+    s = str(val).strip()
+    if ":" in s:
+        try:
+            return int(s.split(":")[0]) + int(s.split(":")[1]) / 60.0
+        except (ValueError, IndexError):
+            return np.nan
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+
+def _compute_player_prior_features(player_df: pd.DataFrame, prior_features: list,
+                                    mpg_cap: float, gp_cap: int) -> pd.DataFrame:
+    """Aggregate player game logs → per-player prior features (lnoddMPG, ln_gp)."""
+    df = player_df.copy()
+    min_col = "MIN_filled" if "MIN_filled" in df.columns else "MIN"
+    df["_min_f"] = df[min_col].apply(_parse_min_float)
+
+    agg = df.groupby("PLAYER_ID").agg(
+        career_gp=("GAME_ID", "nunique"),
+        total_min=("_min_f", "sum"),
+    ).reset_index()
+
+    career_mpg = (agg["total_min"] / agg["career_gp"].clip(lower=1)).clip(upper=mpg_cap)
+    mpg_safe = career_mpg.clip(lower=0.1, upper=mpg_cap - 0.1)
+    agg["lnoddMPG"] = np.log(mpg_safe / (48.5 - mpg_safe))
+
+    if "ln_gp" in prior_features:
+        agg["ln_gp"] = np.log(agg["career_gp"].clip(lower=1, upper=gp_cap))
+
+    agg["PLAYER_ID"] = agg["PLAYER_ID"].astype(str)
+    return agg
+
+
+def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFrame,
+                         h2o, H2OGeneralizedLinearEstimator) -> pd.DataFrame:
+    """
+    Intermediate GLM on prior features → per-player PM_pred → per-game pm_pred_offset.
+
+    Trains a game-level GLM where the predictors are aggregated prior features
+    (e.g. sum of lnoddMPG for home qualifying players minus road) and the target
+    is team_pts. The resulting coefficients define PM_pred per player, which is
+    summed across qualifying players to form the offset column.
+
+    Returns design_df with 'pm_pred_offset' column added.
+    """
+    prior_features = job.get("prior_features", ["lnoddMPG"])
+    mpg_cap = float(job.get("prior_mpg_cap", 30))
+    gp_cap = int(job.get("prior_gp_cap", 400))
+    off_def_split = bool(job.get("off_def_split", True))
+
+    if off_def_split:
+        print("  Prior offset not yet implemented for off_def_split=True — skipping")
+        return design_df
+
+    print(f"  Prior offset: features={prior_features}, mpg_cap={mpg_cap}, gp_cap={gp_cap}")
+
+    prior_df = _compute_player_prior_features(player_df, prior_features, mpg_cap, gp_cap)
+    prior_lookup = prior_df.set_index("PLAYER_ID")
+
+    p_cols = [c for c in design_df.columns if c.startswith("P_")]
+    if not p_cols:
+        raise RuntimeError("No P_ columns in design matrix — prior offset requires off_def_split=False")
+
+    player_ids = [col[2:] for col in p_cols]
+    player_matrix = design_df[p_cols].values  # (n_games, n_players)
+
+    # Game-level aggregate: player_matrix @ feature_vector
+    feat_cols_used = []
+    game_prior = {}
+    for feat in prior_features:
+        if feat not in prior_lookup.columns:
+            print(f"  WARNING: '{feat}' not available — skipping")
+            continue
+        feat_vector = np.array([prior_lookup[feat].get(pid, 0.0) for pid in player_ids])
+        game_prior[feat] = player_matrix @ feat_vector
+        feat_cols_used.append(feat)
+
+    if not feat_cols_used:
+        raise RuntimeError("No prior features could be computed — check player data and prior_features config")
+
+    prior_train = pd.DataFrame(game_prior)
+    prior_train["team_pts"] = design_df["team_pts"].values
+    prior_train = prior_train.dropna()
+
+    h2o_prior = h2o.H2OFrame(prior_train)
+    if h2o_prior["team_pts"].isfactor()[0]:
+        h2o_prior["team_pts"] = h2o_prior["team_pts"].asnumeric()
+
+    prior_glm = H2OGeneralizedLinearEstimator(
+        family="gaussian",
+        alpha=0.0,
+        lambda_=0.0,
+        standardize=True,
+        intercept=True,
+        remove_collinear_columns=True,
+    )
+    print("  Training prior GLM...")
+    prior_glm.train(x=feat_cols_used, y="team_pts", training_frame=h2o_prior)
+
+    coefs = prior_glm.coef()
+    print(f"  Prior coefs: { {k: round(v, 4) for k, v in coefs.items() if k != 'Intercept'} }")
+
+    # Score each player: PM_pred = Σ(coef[feat] × feat_value[player])
+    prior_df = prior_df.copy()
+    prior_df["PM_pred"] = sum(
+        coefs.get(feat, 0.0) * prior_df[feat]
+        for feat in feat_cols_used
+        if feat in prior_df.columns
+    )
+    pm_pred_lookup = prior_df.set_index("PLAYER_ID")["PM_pred"]
+
+    # Per-game offset: player_matrix @ pm_pred_vector
+    pm_pred_vector = np.array([pm_pred_lookup.get(pid, 0.0) for pid in player_ids])
+    offset = player_matrix @ pm_pred_vector
+
+    design_df = design_df.copy()
+    design_df["pm_pred_offset"] = offset
+    s = pd.Series(offset)
+    print(f"  pm_pred_offset: mean={s.mean():.3f}, std={s.std():.3f}, range=[{s.min():.3f}, {s.max():.3f}]")
+
+    return design_df
+
+
 def run_gpm_stage(job) -> dict | None:
     output_dir = get_output_directory(job)
     for ext in ["parquet", "csv"]:
@@ -335,10 +463,30 @@ def run_gpm_stage(job) -> dict | None:
         print(f"Failed to initialize H2O. Ensure Java 8+ is installed and available on PATH.\nError: {e}")
         return None
 
+    use_prior = bool(job.get("use_prior", False))
+
     summary = None
     try:
-        print("Importing into H2O...")
-        h2o_frame = h2o.import_file(design_matrix_path)
+        if use_prior:
+            print("Loading design matrix into pandas for prior computation...")
+            if design_matrix_path.endswith(".parquet"):
+                design_df = pd.read_parquet(design_matrix_path)
+            else:
+                design_df = pd.read_csv(design_matrix_path, low_memory=False)
+
+            for stem in ("imputed_player_data", "cleaned_player_data"):
+                player_prior_df = load_dataframe(output_dir / stem)
+                if player_prior_df is not None:
+                    break
+            else:
+                raise RuntimeError("No player data found for prior computation — run impute or clean stage")
+
+            design_df = _build_prior_offset(job, design_df, player_prior_df, h2o, H2OGeneralizedLinearEstimator)
+            print("Converting to H2O frame...")
+            h2o_frame = h2o.H2OFrame(design_df)
+        else:
+            print("Importing into H2O...")
+            h2o_frame = h2o.import_file(design_matrix_path)
 
         off_def_split = bool(job.get("off_def_split", True))
         o_cols = [c for c in h2o_frame.columns if c.startswith("O_")]
@@ -354,9 +502,9 @@ def run_gpm_stage(job) -> dict | None:
         print(f"H2OFrame: {h2o_frame.shape[0]} rows, {len(predictors)} predictors")
 
         raw_glm = job.get("glm_kwargs", {})
-        print(f"[DEBUG] raw glm_kwargs from job_request: { {k: v for k, v in raw_glm.items() if k in ('lambda_', 'alpha', 'nfolds', 'compute_p_values')} }")
         glm_kwargs = {k: v for k, v in raw_glm.items() if not k.endswith("_note") and v is not None}
-        print(f"[DEBUG] glm_kwargs passed to H2O: { {k: v for k, v in glm_kwargs.items() if k in ('lambda_', 'alpha', 'nfolds', 'compute_p_values')} }")
+        if use_prior and "pm_pred_offset" in h2o_frame.columns:
+            glm_kwargs["offset_column"] = "pm_pred_offset"
         glm = H2OGeneralizedLinearEstimator(**glm_kwargs)
         print("Training GLM...")
         glm.train(x=predictors, y=response, training_frame=h2o_frame)
