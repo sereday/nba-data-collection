@@ -70,6 +70,8 @@ def _save_debug_describe(df, cols, path):
 def _aggregate_logs(df, group_keys):
     df = df.copy()
     df["MIN"] = df["MIN"].apply(_parse_min)
+    # 0 means minutes weren't tracked (early-era games), not that the player played 0 min
+    df["MIN"] = df["MIN"].replace(0.0, np.nan)
 
     present_stats = [s for s in IMPUTABLE_STATS if s in df.columns]
 
@@ -169,6 +171,8 @@ def _apply_imputed(cleaned_df, imp_df, group_keys, present_stats):
         if imp_col not in df.columns:
             continue
         raw = df[s] if s in df.columns else pd.Series(np.nan, index=df.index)
+        if s == "MIN":
+            raw = pd.to_numeric(raw, errors="coerce").replace(0.0, np.nan)
         # null imp_col means player had no season stats match — leave filled null so errors are visible
         df[f"{s}_filled"] = np.where(raw.notna(), raw, df[imp_col])
     drop_cols = [f"{s}_imp" for s in present_stats if f"{s}_imp" in df.columns]
