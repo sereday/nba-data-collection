@@ -10,7 +10,7 @@ from typing import Any, Dict
 
 import pandas as pd
 
-from config import get_output_directory, get_output_format, save_dataframe
+from config import get_output_directory, get_output_format, save_dataframe, load_dataframe
 
 
 def run_clean_stage(job: Dict[str, Any]) -> None:
@@ -104,6 +104,50 @@ def run_clean_stage(job: Dict[str, Any]) -> None:
             print(f"  Dropped {before - after:,} duplicate rows after roster join")
     else:
         print("No roster data found, proceeding without roster join.")
+
+    # Fill missing POSITION from aggregated rosters.parquet (has broader player coverage than
+    # per-season files, which only cover teams fetched in that run).
+    pos_before = player_df["POSITION"].notna().sum() if "POSITION" in player_df.columns else 0
+    agg_roster = load_dataframe(str(output_dir / "rosters"))
+    if agg_roster is not None and "POSITION" in agg_roster.columns:
+        season_col = "SEASON" if "SEASON" in agg_roster.columns else "season"
+        agg_roster = agg_roster.rename(columns={season_col: "_agg_season"})
+        # Normalise integer year (1946) → YYYY-YY string ("1946-47")
+        def _norm_season(val):
+            try:
+                y = int(float(str(val).split("-")[0]))
+                return f"{y}-{str(y + 1)[-2:]}"
+            except (ValueError, TypeError):
+                return str(val)
+        agg_roster["season"] = agg_roster["_agg_season"].apply(_norm_season)
+        agg_pos = (
+            agg_roster[["PLAYER_ID", "season", "POSITION"]]
+            .drop_duplicates(subset=["PLAYER_ID", "season"])
+        )
+        if "POSITION" not in player_df.columns:
+            player_df["POSITION"] = pd.NA
+        missing_mask = player_df["POSITION"].isna() | player_df["POSITION"].astype(str).isin(["", "<NA>", "nan", "None"])
+        player_df = player_df.merge(
+            agg_pos.rename(columns={"POSITION": "_pos_fill"}),
+            on=["PLAYER_ID", "season"],
+            how="left",
+        )
+        player_df.loc[missing_mask, "POSITION"] = player_df.loc[missing_mask, "_pos_fill"]
+        player_df = player_df.drop(columns=["_pos_fill"])
+        pos_after = player_df["POSITION"].notna().sum()
+        filled = pos_after - pos_before
+        print(f"  POSITION fill from rosters.parquet: {pos_before:,} → {pos_after:,} rows (+{filled:,} filled)")
+
+        # Debug: position coverage by season so sparse eras are visible
+        cov = (
+            player_df.groupby("season")["POSITION"]
+            .apply(lambda x: f"{x.notna().sum()}/{len(x)} ({x.notna().sum()/len(x)*100:.0f}%)")
+        )
+        print("  POSITION coverage by season:")
+        for s, v in cov.items():
+            print(f"    {s}: {v}")
+    else:
+        print("  rosters.parquet not found — POSITION limited to per-season roster files and game logs")
 
     # Keep bio data available but don't join it to player data
     if all_bio_dfs:

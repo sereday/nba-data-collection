@@ -2,7 +2,9 @@ import os
 import numpy as np
 import pandas as pd
 
-from config import build_season_plan, get_output_directory, get_output_format, save_dataframe
+import glob
+
+from config import get_output_directory, get_output_format, save_dataframe
 
 IMPUTABLE_STATS = ["MIN", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "OREB", "DREB", "REB", "AST", "STL", "BLK", "TOV", "PF", "PTS"]
 
@@ -190,7 +192,7 @@ def _run_player_impute(season_plan, data_dir, cleaned_df, output_format):
 
     season_stats_df = _load_season_stats(season_plan, data_dir, "player_season_stats", output_format)
     if season_stats_df.empty:
-        raise RuntimeError("No player season stats loaded — check season_start/season_end and season_types in job_request.json")
+        raise RuntimeError("No player season stats loaded — check that player_season_stats files exist in the data directory")
     ext = "parquet" if output_format == "parquet" else "csv"
     _save(season_stats_df, os.path.join(data_dir, f"player_season_stats_combined.{ext}"), output_format)
     print(f"  Saved combined player season stats ({len(season_stats_df):,} rows) → data/player_season_stats_combined.{ext}")
@@ -229,7 +231,7 @@ def _run_team_impute(season_plan, data_dir, output_format):
         frames.append(df)
 
     if not frames:
-        raise RuntimeError("No team game log files found — check season_start/season_end and season_types in job_request.json")
+        raise RuntimeError("No team game log files found — check that player_season_stats files exist in the data directory")
 
     team_logs = pd.concat(frames, ignore_index=True)
 
@@ -239,7 +241,7 @@ def _run_team_impute(season_plan, data_dir, output_format):
 
     season_stats_df = _load_season_stats(season_plan, data_dir, "team_season_stats", output_format)
     if season_stats_df.empty:
-        raise RuntimeError("No team season stats loaded — check season_start/season_end and season_types in job_request.json")
+        raise RuntimeError("No team season stats loaded — check that player_season_stats files exist in the data directory")
     _save_debug_sample(season_stats_df, os.path.join(debug_dir, "team_02_season_stats_sample.csv"))
 
     join_keys = ["TEAM_ID", "season", "season_type"]
@@ -253,12 +255,27 @@ def _run_team_impute(season_plan, data_dir, output_format):
     print(f"Saved imputed team data → {data_dir}/imputed_team_data.parquet + .csv")
 
 
+def _detect_season_plan(data_dir) -> list[tuple[str, str]]:
+    """Detect (season, season_type) pairs from player_season_stats files on disk."""
+    suffix = "_player_season_stats"
+    found = set()
+    for ext in (".csv", ".parquet"):
+        for path in glob.glob(os.path.join(str(data_dir), f"*{suffix}{ext}")):
+            stem = os.path.basename(path)[:-len(ext)]
+            if not stem.endswith(suffix):
+                continue
+            prefix = stem[:-len(suffix)]
+            if len(prefix) > 8 and prefix[7] == "_":
+                found.add((prefix[:7], prefix[8:]))
+    return sorted(found)
+
+
 def run_impute_stage(job):
-    seasons = build_season_plan(job)
-    season_types = list(job.get("season_types", []))
-    season_plan = [(s, st) for s in seasons for st in season_types]
     data_dir = get_output_directory(job)
     output_format = get_output_format(job)
+    season_plan = _detect_season_plan(data_dir)
+    if not season_plan:
+        raise RuntimeError("No player_season_stats files found in data dir — run import first")
 
     cleaned_base = os.path.join(data_dir, "cleaned_player_data")
     cleaned_df = _load_parquet_or_csv(cleaned_base)

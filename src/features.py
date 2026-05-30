@@ -165,6 +165,27 @@ def run_features_stage(job):
         df = df[df["season"] >= training_season_start]
         print(f"  training_season_start filter: {df['GAME_ID'].nunique()}/{before} games kept (>= {training_season_start})")
 
+    training_season_end = job.get("training_season_end")
+    if training_season_end and "season" in df.columns:
+        before = df["GAME_ID"].nunique()
+        df = df[df["season"] <= training_season_end]
+        print(f"  training_season_end filter: {df['GAME_ID'].nunique()}/{before} games kept (<= {training_season_end})")
+
+    # Build season→weight map before pivots consume the df; applied to matrix after build.
+    # season_weight_target is auto-set by the iteration loop (season_run_start/end); not user-configured.
+    season_wt = job.get("season_wt")
+    season_weight_target = job.get("season_weight_target")
+    _game_weight: dict | None = None
+    if season_wt is not None and season_weight_target and "season" in df.columns and "GAME_ID" in df.columns:
+        season_wt = float(season_wt)
+        season_weight_map = {
+            s: season_wt if s == season_weight_target else 1.0
+            for s in df["season"].unique()
+        }
+        n_target = (df["season"] == season_weight_target).sum()
+        print(f"  season_wt={season_wt}: target={season_weight_target} ({n_target:,} rows × {season_wt}), all other seasons × 1.0")
+        _game_weight = df.groupby("GAME_ID")["season"].first().map(season_weight_map).to_dict()
+
     if job.get("pace_adjustment", False):
         raise NotImplementedError(
             "pace_adjustment is not yet ready — blocked on team_season_stats data quality issues. "
@@ -391,6 +412,10 @@ def run_features_stage(job):
         print(f"Design matrix shape: {matrix.shape}")
         print(f"P cols (signed home−road): {sum(c.startswith('P_') for c in matrix.columns)}")
 
+    if _game_weight is not None and "GAME_ID" in matrix.columns:
+        matrix["season_weight"] = matrix["GAME_ID"].map(_game_weight).fillna(1.0)
+        print(f"  season_weight column added (range [{matrix['season_weight'].min():.4f} … {matrix['season_weight'].max():.4f}])")
+
     save_dataframe(matrix, os.path.join(out_dir, "design_matrix"))
     _build_career_summary(job, out_dir)
 
@@ -561,6 +586,19 @@ def _build_career_summary(job: dict, out_dir: str) -> None:
         career["PLAYER_ID"] = career["PLAYER_ID"].astype(str)
         career = career.merge(cntr_career, on="PLAYER_ID", how="left")
         print(f"  Joined counterpart career stats ({len(cntr_career):,} players)")
+
+    # Season-specific minutes for single-season runs
+    target_season = job.get("season_weight_target")
+    if target_season and "season" in all_seasons.columns:
+        season_rows = all_seasons[all_seasons["season"] == target_season]
+        if not season_rows.empty:
+            season_agg = season_rows.groupby("PLAYER_ID", as_index=False).agg(
+                season_gp=("GP", "sum"),
+                season_min=("MIN", "sum"),
+            )
+            season_agg["season_min"] = season_agg["season_min"].round(1)
+            season_agg["season_mpg"] = (season_agg["season_min"] / season_agg["season_gp"].clip(lower=1)).round(2)
+            career = career.merge(season_agg, on="PLAYER_ID", how="left")
 
     # Put identifiers first
     id_cols = [c for c in ["PLAYER_ID", "PLAYER_NAME"] if c in career.columns]

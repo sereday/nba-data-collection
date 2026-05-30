@@ -97,4 +97,4 @@ def build_season_plan(job: Dict[str, Any]) -> list[str]:
     if "seasons" in job:
         seasons = list(job["seasons"])
         return seasons if ascending else list(reversed(seasons))
-    raise ValueError("job_request.json must define either season_start/season_end or seasons")
+    return []

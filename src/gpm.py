@@ -376,7 +376,10 @@ def _build_prior_offset(job: dict, design_df: pd.DataFrame, player_df: pd.DataFr
     print(f"  Prior offset: file={prior_path.name}, features={prior_features}, mpg_cap={mpg_cap}, gp_cap={gp_cap}")
 
     # --- load and prepare prior training data ---
-    prior_file_df = pd.read_csv(prior_path)
+    with open(prior_path) as _f:
+        _lines = _f.readlines()
+    _header_row = next((i for i, l in enumerate(_lines) if "player_id" in l), 0)
+    prior_file_df = pd.read_csv(prior_path, skiprows=_header_row)
     for col in ("player_id", "career_mpg", "combined_rating"):
         if col not in prior_file_df.columns:
             raise RuntimeError(f"Prior file missing required column '{col}': {prior_path}")
@@ -527,6 +530,9 @@ def run_gpm_stage(job) -> dict | None:
         glm_kwargs = {k: v for k, v in raw_glm.items() if not k.endswith("_note") and v is not None}
         if use_prior and "pm_pred_offset" in h2o_frame.columns:
             glm_kwargs["offset_column"] = "pm_pred_offset"
+        if "season_weight" in h2o_frame.columns and "weights_column" not in glm_kwargs:
+            glm_kwargs["weights_column"] = "season_weight"
+            print("  Auto-wired season_weight as GLM weights_column")
         glm = H2OGeneralizedLinearEstimator(**glm_kwargs)
         print("Training GLM...")
         glm.train(x=predictors, y=response, training_frame=h2o_frame)
@@ -648,6 +654,10 @@ def run_gpm_stage(job) -> dict | None:
             gp_col = ["games_played"] if "games_played" in results.columns else []
             print(f"\nGPM vs xRAPM — top 20 by GPM combined ({len(matched)} matched):")
             print(matched[disp_name + ["combined_rating"] + gp_col + rapm_cols].to_string(index=False))
+
+        season_label = job.get("season_weight_target")
+        if season_label:
+            results.insert(0, "season", season_label)
 
         results_dir = _ROOT / "results"
         results_dir.mkdir(exist_ok=True)

@@ -1130,6 +1130,13 @@ def _open_rosters_in_excel(job: Dict[str, Any]) -> None:
     os.startfile(str(out_path))
 
 
+def _iter_seasons(start: str, end: str) -> list[str]:
+    """Return all YYYY-YY seasons from start to end inclusive."""
+    def _yr(s: str) -> int:
+        return int(s.split("-")[0])
+    return [f"{y}-{str(y + 1)[-2:]}" for y in range(_yr(start), _yr(end) + 1)]
+
+
 def run_job(job: Dict[str, Any]) -> None:
     """Execute the enabled pipeline stages."""
     enabled_stages = get_enabled_stages(job)
@@ -1154,13 +1161,108 @@ def run_job(job: Dict[str, Any]) -> None:
         from impute import run_impute_stage
         run_impute_stage(job)
 
-    if "features" in enabled_stages:
-        from features import run_features_stage
-        run_features_stage(job)
+    season_run_start = job.get("season_run_start")
+    season_run_end   = job.get("season_run_end")
+    run_features = "features" in enabled_stages
+    run_gpm      = "gpm" in enabled_stages
 
-    if "gpm" in enabled_stages:
+    if season_run_start and season_run_end and (run_features or run_gpm):
+        from features import run_features_stage
         from gpm import run_gpm_stage
-        run_gpm_stage(job)
+        seasons = _iter_seasons(season_run_start, season_run_end)
+        base_run_name = job.get("run_name", "run") or "run"
+        print(f"\nSeason iteration: {len(seasons)} run(s) ({season_run_start} → {season_run_end})")
+        for season in seasons:
+            print(f"\n{'='*60}\nSeason run: {season}\n{'='*60}")
+            iter_job = {**job, "training_season_end": None, "season_weight_target": season, "run_name": f"{base_run_name}_{season}"}
+            if run_features:
+                run_features_stage(iter_job)
+            if run_gpm:
+                run_gpm_stage(iter_job)
+
+        if run_gpm:
+            import pandas as pd
+            results_dir = Path(__file__).resolve().parent.parent / "results"
+            output_dir = get_output_directory(job)
+
+            # --- stack per-season results ---
+            stacked = []
+            for season in seasons:
+                p = results_dir / f"gpm_results_{base_run_name}_{season}.csv"
+                if p.exists():
+                    stacked.append(pd.read_csv(p))
+            if not stacked:
+                print("  No per-season result files found to stack.")
+            else:
+                combined = pd.concat(stacked, ignore_index=True)
+                stacked_path = results_dir / f"gpm_results_{base_run_name}_stacked.csv"
+                combined.to_csv(stacked_path, index=False)
+                print(f"\nStacked results ({len(combined):,} rows × {len(seasons)} seasons) → {stacked_path}")
+
+                # --- compute per-player per-season minutes from player data ---
+                from config import load_dataframe
+                player_df = None
+                for stem in ("imputed_player_data", "cleaned_player_data"):
+                    player_df = load_dataframe(output_dir / stem, columns=["PLAYER_ID", "season", "MIN", "MIN_filled"])
+                    if player_df is not None:
+                        break
+
+                if player_df is None:
+                    print("  Cannot compute minute weights — no player data found. Skipping weighted average.")
+                else:
+                    from features import _parse_min
+                    min_col = "MIN_filled" if "MIN_filled" in player_df.columns else "MIN"
+                    player_df["_min_float"] = player_df[min_col].apply(_parse_min)
+                    season_min = (
+                        player_df[player_df["season"].isin(seasons)]
+                        .groupby(["PLAYER_ID", "season"])["_min_float"]
+                        .sum()
+                        .reset_index()
+                        .rename(columns={"PLAYER_ID": "player_id", "_min_float": "season_min"})
+                    )
+                    season_min["player_id"] = season_min["player_id"].astype(str)
+                    combined["player_id"] = combined["player_id"].astype(str)
+
+                    combined = combined.merge(season_min, on=["player_id", "season"], how="left")
+                    combined["season_min"] = combined["season_min"].fillna(0)
+
+                    # Weighted average of rating columns by season_min
+                    rating_cols = [c for c in ["combined_rating", "offensive_rating", "defensive_rating",
+                                               "combined_se", "offensive_se", "defensive_se"]
+                                   if c in combined.columns]
+
+                    def _wavg(g):
+                        w = g["season_min"]
+                        total = w.sum()
+                        row = {"player_id": g["player_id"].iloc[0], "total_min": total, "seasons": len(g)}
+                        if "player_name" in g.columns:
+                            row["player_name"] = g["player_name"].iloc[0]
+                        for col in rating_cols:
+                            row[col] = (g[col] * w).sum() / total if total > 0 else float("nan")
+                        return pd.Series(row)
+
+                    name_col = ["player_name"] if "player_name" in combined.columns else []
+                    final = (
+                        combined.groupby("player_id", group_keys=False)
+                        .apply(_wavg)
+                        .reset_index(drop=True)
+                        .sort_values("combined_rating", ascending=False)
+                    )
+                    # Put name first
+                    id_cols = name_col + ["player_id", "seasons", "total_min"]
+                    other = [c for c in final.columns if c not in id_cols]
+                    final = final[id_cols + other]
+
+                    final_path = results_dir / f"gpm_results_{base_run_name}.csv"
+                    final.to_csv(final_path, index=False)
+                    print(f"Weighted-average results ({len(final):,} players) → {final_path}")
+    else:
+        if run_features:
+            from features import run_features_stage
+            run_features_stage(job)
+        if run_gpm:
+            from gpm import run_gpm_stage
+            run_gpm_stage(job)
 
     print("\nPipeline completed successfully.")
 
